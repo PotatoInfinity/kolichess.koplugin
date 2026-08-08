@@ -169,10 +169,6 @@ function PuzzleScreen:buildLayout()
         fullscreen = true,
         title = _("Lichess Puzzles"),
         subtitle = self.info_text,
-        left_icon = "appbar.close",
-        left_icon_tap_callback = function()
-            self:onExit()
-        end,
     }
 
     self.board = Board:new{

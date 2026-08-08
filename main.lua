@@ -577,12 +577,6 @@ function Kochess:buildGameLayout()
         fullscreen = true,
         title = _("Lichess"),
         subtitle = _("Connecting..."),
-        left_icon = "appbar.close",
-        left_icon_size_ratio = 1.0,
-        right_icon_size_ratio = 1.0,
-        left_icon_tap_callback = function()
-            self:onExitGame()
-        end,
     }
 
     self.board = ChessBoard:new{
