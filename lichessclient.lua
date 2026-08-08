@@ -1,0 +1,305 @@
+-- Lichess HTTPS + SSE client for KOReader.
+-- Primary transport: LuaSocket + LuaSec (both bundled with KOReader).
+-- Fallback transport: `curl` subprocess (streams to a temp file that is polled).
+
+local UIManager = require("ui/uimanager")
+local json = require("json")
+local _ = require("gettext")
+
+local BASE_URL = "https://lichess.org"
+
+local LichessClient = {}
+
+-- Prefer HTTPS if LuaSec is available, rely on curl for everything otherwise.
+local socket_ok = pcall(require, "socket")
+local ssl_ok = pcall(require, "ssl")
+local https, ltn12, socket, ssl
+
+if socket_ok then socket = require("socket") end
+if ssl_ok then ssl = require("ssl") end
+if pcall(require, "ssl.https") then
+    https = require("ssl.https")
+end
+if pcall(require, "ltn12") then ltn12 = require("ltn12") end
+
+local function hasCmd(cmd)
+    local f = io.popen("command -v " .. cmd .. " 2>/dev/null")
+    if not f then return false end
+    local out = f:read("*l") or ""
+    f:close()
+    return out ~= ""
+end
+
+LichessClient.transport = (socket and https and ltn12) and "luasocket" or (hasCmd("curl") and "curl") or nil
+
+--- Read the API token from token.txt in the plugin root.
+--- @param plugin_path string
+--- @return string|nil
+function LichessClient.readToken(plugin_path)
+    local path = plugin_path .. "/token.txt"
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local content = f:read("*a")
+    f:close()
+    -- First non-empty, non-comment line is the token.
+    for line in (content or ""):gmatch("[^\r\n]+") do
+        line = line:gsub("^%s+", ""):gsub("%s+$", "")
+        if line ~= "" and not line:match("^[#;]") then
+            return line
+        end
+    end
+    return nil
+end
+
+--- REST request with Bearer auth.
+--- @param method string "GET"|"POST"|"DELETE"
+--- @param path string e.g. "/api/account"
+--- @param opts table { token, query, body }
+--- @return boolean ok, string|table body, number status
+function LichessClient.request(method, path, opts)
+    opts = opts or {}
+    local url = BASE_URL .. path
+    if opts.query and next(opts.query) then
+        local parts = {}
+        for k, v in pairs(opts.query) do
+            parts[#parts + 1] = k .. "=" .. tostring(v)
+        end
+        url = url .. "?" .. table.concat(parts, "&")
+    end
+
+    local headers = {
+        ["Accept"] = "application/json",
+    }
+    if opts.token then
+        headers["Authorization"] = "Bearer " .. opts.token
+    end
+    if opts.body then
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    end
+
+    if LichessClient.transport == "luasocket" then
+        return LichessClient.requestLuaSocket(method, url, headers, opts.body)
+    end
+    if LichessClient.transport == "curl" then
+        return LichessClient.requestCurl(method, url, headers, opts.body)
+    end
+    return false, _("No network transport available (LuaSocket nor curl)."), 0
+end
+
+function LichessClient.requestLuaSocket(method, url, headers, body)
+    local sink = {}
+    local req = {
+        url = url,
+        method = method,
+        headers = headers,
+        sink = ltn12.sink.table(sink),
+    }
+    if body then
+        req.source = ltn12.source.string(body)
+    end
+    local ok, code, resp_headers = https.request(req)
+    if not ok then
+        return false, tostring(code), 0
+    end
+    local text = table.concat(sink)
+    local ok, data = pcall(json.decode, text)
+    if ok then
+        return true, data, tonumber(code) or 0
+    end
+    return true, text, tonumber(code) or 0
+end
+
+function LichessClient.requestCurl(method, url, headers, body)
+    local cmd = { "curl", "-sS", "-f", "-L", "-X", method, "-A", "koreader-lichess/1.0" }
+    for k, v in pairs(headers or {}) do
+        cmd[#cmd + 1] = "-H"
+        cmd[#cmd + 1] = string.format("%s: %s", k, v)
+    end
+    if body then
+        cmd[#cmd + 1] = "--data-binary"
+        cmd[#cmd + 1] = body
+    end
+    cmd[#cmd + 1] = url
+    local shell_cmd = table.concat(cmd, " ")
+    local f = io.popen(shell_cmd .. " 2>/dev/null")
+    if not f then return false, _("Could not launch curl."), 0 end
+    local text = f:read("*a")
+    -- Lua 5.1: io.popen:close() returns (nil, "exit", code) on exit.
+    local ok_close, reason, code = f:close()
+    if not ok_close and reason == "exit" then
+        -- curl -f exits 22 on HTTP >= 400; the real status is not available.
+        return false, text, (tonumber(code) == 22) and 0 or (tonumber(code) or 0)
+    elseif not ok_close then
+        return false, text, 0
+    end
+    local ok, data = pcall(json.decode, text)
+    if ok then
+        return true, data, 200
+    end
+    return true, text, 200
+end
+
+--- Open a non-blocking NDJSON/SSE stream.
+--- Each non-empty JSON line is passed to onData. The stream must be closed
+--- with handle:close() when done.
+--- @param url string
+--- @param token string
+--- @param onData function(json_value)
+--- @param onError function(message)
+--- @return table handle { close = function }
+function LichessClient.openStream(url, token, onData, onError)
+    if LichessClient.transport == "luasocket" then
+        return LichessClient.openStreamSocket(url, token, onData, onError)
+    end
+    if LichessClient.transport == "curl" then
+        return LichessClient.openStreamCurl(url, token, onData, onError)
+    end
+    onError(_("No network transport available (LuaSocket nor curl)."))
+    return nil
+end
+
+function LichessClient.openStreamSocket(url, token, onData, onError)
+    local parsed_url = url:match("^https?://([^/]+)(.*)$")
+    if not parsed_url then
+        onError(_("Invalid stream URL."))
+        return nil
+    end
+    local host, path = parsed_url:match("^([^/]+)(/.*)$")
+    if not host then
+        host = parsed_url:match("^([^/]+)$")
+        path = "/"
+    end
+
+    local sock = socket.tcp()
+    sock:settimeout(10)
+    local ok, err = sock:connect(host, 443)
+    if not ok then
+        onError(_("Could not connect to lichess: ") .. tostring(err))
+        return nil
+    end
+    local tls_sock, terr = pcall(ssl.wrap, sock, {
+        mode = "client",
+        protocol = "any",
+        verify = "none",
+        options = { "all" },
+    })
+    if not tls_sock then
+        sock:close()
+        onError(_("TLS handshake failed: ") .. tostring(terr))
+        return nil
+    end
+    tls_sock:settimeout(0)
+    local hs_ok, hs_err = tls_sock:dohandshake()
+    if not hs_ok then
+        pcall(function() tls_sock:close() end)
+        onError(_("TLS handshake failed: ") .. tostring(hs_err))
+        return nil
+    end
+
+    local request = string.format(
+        "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nAccept: application/x-ndjson\r\nConnection: close\r\nUser-Agent: koreader-lichess/1.0\r\n\r\n",
+        path, host, token)
+    local w_ok, w_err = tls_sock:send(request)
+    if not w_ok then
+        pcall(function() tls_sock:close() end)
+        onError(_("Stream request failed: ") .. tostring(w_err))
+        return nil
+    end
+
+    local handle = { closed = false }
+    local http_body_started = false
+
+    local function step()
+        if handle.closed then return end
+        local line, err = tls_sock:receive("*l")
+        if line then
+            if not http_body_started then
+                if line == "" then
+                    http_body_started = true
+                end
+            elseif line ~= "" and line:sub(1, 1) == "{" then
+                local ok_parse, data = pcall(json.decode, line)
+                if ok_parse and data then
+                    onData(data)
+                end
+            end
+            UIManager:scheduleIn(0.05, step)
+            return
+        end
+        if err == "timeout" then
+            UIManager:scheduleIn(0.2, step)
+            return
+        end
+        -- Connection closed by server or fatal error.
+        if err == "closed" then
+            if onError then onError(nil) end
+        else
+            if onError then onError(tostring(err)) end
+        end
+        handle.closed = true
+        pcall(function() tls_sock:close() end)
+    end
+
+    handle.close = function()
+        if handle.closed then return end
+        handle.closed = true
+        pcall(function() tls_sock:close() end)
+    end
+
+    UIManager:nextTick(step)
+    return handle
+end
+
+function LichessClient.openStreamCurl(url, token, onData, onError)
+    local tmp = os.tmpname()
+    local headers = string.format('-H "Authorization: Bearer %s" -H "Accept: application/x-ndjson"', token)
+    local cmd = string.format(
+        'curl -sN -L -A "koreader-lichess/1.0" %s "%s" > "%s" 2>/dev/null &',
+        headers, url, tmp)
+    os.execute(cmd)
+
+    local handle = { closed = false, tmp = tmp }
+    local size = 0
+    local buffer = ""
+
+    local function poll()
+        if handle.closed then return end
+        local f = io.open(tmp, "r")
+        if f then
+            f:seek("set", size)
+            local chunk = f:read("*a")
+            f:close()
+            if chunk and #chunk > 0 then
+                size = size + #chunk
+                buffer = buffer .. chunk
+                while true do
+                    local line, rest = buffer:match("^(.-)\n(.*)$")
+                    if not line then break end
+                    buffer = rest
+                    line = line:gsub("\r$", "")
+                    if line ~= "" and line:sub(1, 1) == "{" then
+                        local ok_parse, data = pcall(json.decode, line)
+                        if ok_parse and data then
+                            onData(data)
+                        end
+                    end
+                end
+            end
+        end
+        if not handle.closed then
+            UIManager:scheduleIn(0.2, poll)
+        end
+    end
+
+    handle.close = function()
+        if handle.closed then return end
+        handle.closed = true
+        os.execute('pkill -f "curl.*' .. tmp .. '" 2>/dev/null')
+        pcall(os.remove, tmp)
+    end
+
+    UIManager:nextTick(poll)
+    return handle
+end
+
+return LichessClient
