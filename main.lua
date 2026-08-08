@@ -79,6 +79,10 @@ local Kochess = FrameContainer:extend{
     opponent = nil,
     status = "idle",
     seek_handle = nil,
+    seek_post_handle = nil,
+    challenge_id = nil,
+    challenge_watchdog = nil,
+    last_seek_opts = nil,
     game_handle = nil,
     game_watchdog = nil,
     game_retry_count = 0,
@@ -134,9 +138,17 @@ function Kochess:onCloseWidget()
 end
 
 function Kochess:closeStreams()
+    if self.challenge_watchdog then
+        self.challenge_watchdog:cancel()
+        self.challenge_watchdog = nil
+    end
     if self.seek_handle then
         self.seek_handle:close()
         self.seek_handle = nil
+    end
+    if self.seek_post_handle then
+        self.seek_post_handle:close()
+        self.seek_post_handle = nil
     end
     if self.game_handle then
         self.game_handle:close()
@@ -167,6 +179,7 @@ function Kochess:showLobby()
     local lobby = Lobby:new{
         parent = self,
         onStart = function(opts) self:startSeek(opts) end,
+        onBot = function(opts) self:startBotGame(opts) end,
         onPuzzles = function() self:openPuzzles() end,
         onExit = function() self:onExitPlugin() end,
     }
@@ -195,6 +208,7 @@ function Kochess:startSeek(opts)
     self.wtime = opts.minutes * 60
     self.btime = opts.minutes * 60
     self.game_id = nil
+    self.last_seek_opts = opts
     self.status = "seeking"
     self:buildGameLayout()
     UIManager:show(self)
@@ -203,13 +217,76 @@ function Kochess:startSeek(opts)
     self:setInfoString(_("Looking for an opponent..."))
 
     local token = self.token
-    local params = {
+    -- Lichess API docs: /api/board/seek is a streaming endpoint. The POST
+    -- body carries the form params; the connection must stay open to keep
+    -- the seek active (closing it cancels the seek). The response sends no
+    -- JSON on success - the event stream delivers the gameStart event.
+    local form = {}
+    for k, v in pairs({
         rated = opts.rated and "true" or "false",
         time = tostring(opts.minutes),
         increment = tostring(opts.increment),
         color = opts.color,
         variant = "standard",
+    }) do
+        form[#form + 1] = k .. "=" .. tostring(v)
+    end
+    local body = table.concat(form, "&")
+    self.retry_count = 0
+    -- Docs: open the event stream FIRST, then the seek stream, so a
+    -- gameStart event is not missed if the seek is accepted immediately.
+    UIManager:nextTick(function()
+        if self.status ~= "seeking" then return end
+        self.seek_handle = Lichess.openStream(
+            BASE_URL .. "/api/stream/event",
+            token,
+            function(data) self:onEvent(data) end,
+            function(err) self:onStreamError("event", err) end
+        )
+        if self.status ~= "seeking" then return end
+        self.seek_post_handle = Lichess.openStream(
+            BASE_URL .. "/api/board/seek",
+            token,
+            function(data)
+                -- The seek stream sends no data on success; a JSON error
+                -- object means the seek was rejected (e.g. invalid params).
+                if data and data.error then self:onSeekError(data.error) end
+            end,
+            function() self:onSeekStreamClosed() end,
+            { method = "POST", body = body }
+        )
+    end)
+end
+
+-- bot play
+local STOCKFISH_BOT = "stockfish"
+
+function Kochess:startBotGame(opts)
+    self.rated = opts.rated
+    self.speed = opts.speed or "blitz"
+    self.wtime = opts.minutes * 60
+    self.btime = opts.minutes * 60
+    self.game_id = nil
+    self.challenge_id = nil
+    self.status = "seeking"
+    self:buildGameLayout()
+    UIManager:show(self)
+    self.status_bar:setTitle(_("Challenging Stockfish..."))
+    self.status_bar:setSubTitle(_("Waiting for the bot to accept"))
+    self:setInfoString(_("Challenging Stockfish..."))
+
+    local token = self.token
+    -- The challenge API takes the clock in seconds via form params. Bots
+    -- with bot:play enabled auto-accept; the gameStart event then arrives
+    -- on the event stream (game id == challenge id).
+    local form = {
+        "rated=" .. (opts.rated and "true" or "false"),
+        "clock.limit=" .. tostring(opts.minutes * 60),
+        "clock.increment=" .. tostring(opts.increment),
+        "color=" .. tostring(opts.color),
+        "variant=standard",
     }
+    local body = table.concat(form, "&")
     self.retry_count = 0
     UIManager:nextTick(function()
         if self.status ~= "seeking" then return end
@@ -219,20 +296,99 @@ function Kochess:startSeek(opts)
             function(data) self:onEvent(data) end,
             function(err) self:onStreamError("event", err) end
         )
+        if self.status ~= "seeking" then return end
+        Lichess.requestAsync("POST", "/api/challenge/" .. STOCKFISH_BOT, { token = token, body = body }, function(ok, challenge)
+            if self.status ~= "seeking" then return end
+            if ok and type(challenge) == "table" and challenge.id then
+                self.challenge_id = challenge.id
+                -- Defensive timeout: bots usually accept instantly, but if
+                -- the bot is offline the 20s challenge would expire quietly
+                -- and we would be stuck. Cancel it and report the failure.
+                self.challenge_watchdog = UIManager:scheduleIn(30, function()
+                    self.challenge_watchdog = nil
+                    if self.status == "seeking" and not self.game_id and self.challenge_id then
+                        Lichess.requestAsync("POST", "/api/challenge/" .. self.challenge_id .. "/cancel", { token = token })
+                        self:onSeekError(_("Stockfish did not accept the challenge."))
+                    end
+                end)
+            else
+                local err = type(challenge) == "table" and challenge.error or tostring(challenge)
+                self:onSeekError(err)
+            end
+        end)
     end)
-    Lichess.requestAsync("POST", "/api/board/seek", { token = token, query = params }, function(ok, body, status)
-        if not ok and self.status == "seeking" then
-            self:setInfoString(_("Seek failed (status ") .. tostring(status) .. "). " .. tostring(body))
+end
+
+function Kochess:onSeekError(err)
+    if self.status ~= "seeking" then return end
+    if self.challenge_watchdog then
+        self.challenge_watchdog:cancel()
+        self.challenge_watchdog = nil
+    end
+    if self.seek_handle then
+        self.seek_handle:close()
+        self.seek_handle = nil
+    end
+    if self.seek_post_handle then
+        self.seek_post_handle:close()
+        self.seek_post_handle = nil
+    end
+    self.status = "idle"
+    self:setInfoString(_("Seek failed: ") .. tostring(err))
+    self.status_bar:setTitle(_("Seek failed"))
+    self.status_bar:setSubTitle("")
+    UIManager:setDirty(self, "ui")
+end
+
+function Kochess:onSeekStreamClosed()
+    -- The seek stream closed. This happens when the seek was accepted (in
+    -- which case gameStart follows on the event stream) or when Lichess
+    -- expired the seek because no opponent was found. Wait briefly for a
+    -- gameStart before reporting the seek as failed.
+    if self.status ~= "seeking" then return end
+    UIManager:scheduleIn(5, function()
+        if self.status ~= "seeking" or self.game_id then return end
+        if self.seek_handle then
+            self.seek_handle:close()
+            self.seek_handle = nil
         end
+        if self.seek_post_handle then
+            self.seek_post_handle:close()
+            self.seek_post_handle = nil
+        end
+        self.status = "idle"
+        self:setInfoString(_("No opponent found. Please try again."))
+        self.status_bar:setTitle(_("No opponent found"))
+        self.status_bar:setSubTitle("")
+        UIManager:setDirty(self, "ui")
+        UIManager:show(ConfirmBox:new{
+            text = _("No opponent found.\n\nPlay against Stockfish instead?"),
+            ok_text = _("Play vs Bot"),
+            cancel_text = _("Lobby"),
+            ok_callback = function()
+                self:startBotGame(self.last_seek_opts)
+            end,
+            cancel_callback = function()
+                self:showLobby()
+            end,
+        })
     end)
 end
 
 function Kochess:onEvent(data)
     if not data then return end
     if data.type == "gameStart" then
+        if self.challenge_watchdog then
+            self.challenge_watchdog:cancel()
+            self.challenge_watchdog = nil
+        end
         if self.seek_handle then
             self.seek_handle:close()
             self.seek_handle = nil
+        end
+        if self.seek_post_handle then
+            self.seek_post_handle:close()
+            self.seek_post_handle = nil
         end
         local game_id = data.game and data.game.id
         if game_id then

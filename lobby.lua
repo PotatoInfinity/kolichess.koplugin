@@ -75,6 +75,7 @@ function LobbyWidget:new(opts)
     self = setmetatable({
         parent = opts.parent,
         onStart = opts.onStart,
+        onBot = opts.onBot,
         onPuzzles = opts.onPuzzles,
         onExit = opts.onExit,
         token = opts.parent.token,
@@ -331,6 +332,7 @@ function LobbyWidget:buildActions()
         return ButtonWidget:new{ text = text, width = w, radius = Size.radius.button, padding = Size.padding.small, callback = cb }
     end
     self.action_start = makeButton(_("Start Game"), function() self:startGame() end)
+    self.action_bot = makeButton(_("Play vs Stockfish"), function() self:startBotGame() end)
     self.action_puzzles = makeButton(_("Puzzles"), function()
         if self.onPuzzles then self.onPuzzles() end
     end)
@@ -338,6 +340,14 @@ function LobbyWidget:buildActions()
         UIManager:close(self.dialog)
         if self.onExit then self.onExit() end
     end)
+end
+
+function LobbyWidget:currentOpts()
+    local c = self.changes
+    return {
+        rated = c.rated, minutes = c.time_minutes, increment = c.time_increment, color = c.color,
+        speed = SPEED_BY_MIN(c.time_minutes, c.time_increment),
+    }
 end
 
 function LobbyWidget:startGame()
@@ -348,13 +358,20 @@ function LobbyWidget:startGame()
         })
         return
     end
-    local c = self.changes
-    local opts = {
-        rated = c.rated, minutes = c.time_minutes, increment = c.time_increment, color = c.color,
-        speed = SPEED_BY_MIN(c.time_minutes, c.time_increment),
-    }
     UIManager:close(self.dialog)
-    if self.onStart then self.onStart(opts) end
+    if self.onStart then self.onStart(self:currentOpts()) end
+end
+
+function LobbyWidget:startBotGame()
+    if not self.token then
+        UIManager:show(InfoMessage:new{
+            text = _("No token found.\n\nCreate token.txt in the plugin folder.\nTap the account button at the top for instructions."),
+            show_animation = false,
+        })
+        return
+    end
+    UIManager:close(self.dialog)
+    if self.onBot then self.onBot(self:currentOpts()) end
 end
 
 function LobbyWidget:assembleContent()
@@ -377,6 +394,8 @@ function LobbyWidget:assembleContent()
             CenterContainer:new{ dimen = Geometry:new{ w = D.width, h = self.rated_group:getSize().h }, self.rated_group },
             VerticalSpan:new{ width = Size.padding.small },
             CenterContainer:new{ dimen = Geometry:new{ w = D.width, h = self.action_start:getSize().h }, self.action_start },
+            VerticalSpan:new{ width = Size.padding.small },
+            CenterContainer:new{ dimen = Geometry:new{ w = D.width, h = self.action_bot:getSize().h }, self.action_bot },
             VerticalSpan:new{ width = Size.padding.small },
             CenterContainer:new{ dimen = Geometry:new{ w = D.width, h = self.action_puzzles:getSize().h }, self.action_puzzles },
             VerticalSpan:new{ width = Size.padding.small },

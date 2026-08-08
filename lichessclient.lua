@@ -58,16 +58,17 @@ end
 --- @param path string e.g. "/api/account"
 --- @param opts table { token, query, body }
 --- @return boolean ok, string|table body, number status
-local function buildUrl(path, query)
-    local url = BASE_URL .. path
-    if query and next(query) then
-        local parts = {}
-        for k, v in pairs(query) do
-            parts[#parts + 1] = k .. "=" .. tostring(v)
-        end
-        url = url .. "?" .. table.concat(parts, "&")
+local function queryPart(query)
+    if not query or not next(query) then return "" end
+    local parts = {}
+    for k, v in pairs(query) do
+        parts[#parts + 1] = k .. "=" .. tostring(v)
     end
-    return url
+    return "?" .. table.concat(parts, "&")
+end
+
+local function buildUrl(path, query)
+    return BASE_URL .. path .. queryPart(query)
 end
 
 local function buildHeaders(opts)
@@ -151,8 +152,8 @@ function LichessClient.requestAsync(method, path, opts, callback)
     local out = os.tmpname()
     local done = out .. ".done"
 
-    -- Spawn curl in the background; write a DONE sentinel when it exits.
-    os.execute(string.format('( %s > "%s" 2>/dev/null; echo done > "%s" ) &',
+    -- Spawn curl in the background; write its exit code when it exits.
+    os.execute(string.format('( %s > "%s" 2>/dev/null; echo $? > "%s" ) &',
         shell, out, done))
 
     local handle = { closed = false }
@@ -163,6 +164,7 @@ function LichessClient.requestAsync(method, path, opts, callback)
             UIManager:scheduleIn(0.25, poll)
             return
         end
+        local exit_code = (df:read("*l") or ""):gsub("%s+", "")
         df:close()
         handle.closed = true
         local f = io.open(out, "rb")
@@ -173,14 +175,15 @@ function LichessClient.requestAsync(method, path, opts, callback)
         end
         pcall(os.remove, out)
         pcall(os.remove, done)
-        -- curl -f exits non-zero on HTTP >= 400: treat empty/text-only as error.
+        -- curl -f exits non-zero on HTTP >= 400 (exit 22), network errors,
+        -- timeouts, etc. A zero exit code means the server sent 2xx.
         local ok, body, status
-        if text and text:sub(1, 1) == "{" then
+        if exit_code == "0" or exit_code == "" then
             ok, body = jsonOrText(text)
             status = ok and 200 or 0
         else
             ok = false
-            body = text ~= "" and text or _("Request failed (check token/network).")
+            body = (text ~= "" and text) or _("Request failed (check token/network).")
             status = 0
         end
         if callback then callback(ok, body, status) end
@@ -256,18 +259,21 @@ end
 --- @param onData function(json_value)
 --- @param onError function(message)
 --- @return table handle { close = function }
-function LichessClient.openStream(url, token, onData, onError)
+function LichessClient.openStream(url, token, onData, onError, opts)
+    opts = opts or {}
     if LichessClient.transport == "luasocket" then
-        return LichessClient.openStreamSocket(url, token, onData, onError)
+        return LichessClient.openStreamSocket(url, token, onData, onError, opts)
     end
     if LichessClient.transport == "curl" then
-        return LichessClient.openStreamCurl(url, token, onData, onError)
+        return LichessClient.openStreamCurl(url, token, onData, onError, opts)
     end
     onError(_("No network transport available (LuaSocket nor curl)."))
     return nil
 end
 
-function LichessClient.openStreamSocket(url, token, onData, onError)
+function LichessClient.openStreamSocket(url, token, onData, onError, opts)
+    opts = opts or {}
+    url = url .. queryPart(opts.query)
     local parsed_url = url:match("^https?://([^/]+)(.*)$")
     if not parsed_url then
         onError(_("Invalid stream URL."))
@@ -350,9 +356,21 @@ function LichessClient.openStreamSocket(url, token, onData, onError)
         if handle.closed then return end
         local hs_ok, hs_err = tls_sock:dohandshake()
         if hs_ok then
+            local method = opts.method or "GET"
+            local body = opts.body or ""
             local request = string.format(
-                "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nAccept: application/x-ndjson\r\nConnection: close\r\nUser-Agent: koreader-lichess/1.0\r\n\r\n",
-                path, host, token)
+                "%s %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nAccept: application/x-ndjson\r\nConnection: close\r\nUser-Agent: koreader-lichess/1.0",
+                method, path, host, token)
+            if method == "POST" then
+                request = request .. "\r\nContent-Length: " .. #body
+                if body ~= "" then
+                    request = request .. "\r\nContent-Type: application/x-www-form-urlencoded"
+                end
+            end
+            request = request .. "\r\n\r\n"
+            if method == "POST" and body ~= "" then
+                request = request .. body
+            end
             local w_ok, w_err = tls_sock:send(request)
             if not w_ok then
                 fail(_("Stream request failed: ") .. tostring(w_err))
@@ -420,14 +438,29 @@ function LichessClient.openStreamSocket(url, token, onData, onError)
     return handle
 end
 
-function LichessClient.openStreamCurl(url, token, onData, onError)
+function LichessClient.openStreamCurl(url, token, onData, onError, opts)
+    opts = opts or {}
+    local method = opts.method or "GET"
+    local body = opts.body or ""
+    local method_flag = ""
+    if method == "POST" then
+        if body ~= "" then
+            method_flag = '--data-binary "' .. tostring(body):gsub('"', '\\"') .. '"'
+        else
+            method_flag = "-X POST"
+        end
+    end
+    local full_url = url .. queryPart(opts.query)
     local tmp = os.tmpname()
     local errfile = os.tmpname()
     local pidfile = os.tmpname()
     local headers = string.format('-H "Authorization: Bearer %s" -H "Accept: application/x-ndjson"', token)
+    if method == "POST" and body ~= "" then
+        headers = headers .. ' -H "Content-Type: application/x-www-form-urlencoded"'
+    end
     local cmd = string.format(
-        '( curl -sN -L --connect-timeout 15 -A "koreader-lichess/1.0" %s "%s" > "%s" 2> "%s" & echo $! > "%s" )',
-        headers, url, tmp, errfile, pidfile)
+        '( curl -sN -L --connect-timeout 15 -A "koreader-lichess/1.0" %s %s "%s" > "%s" 2> "%s" & echo $! > "%s" )',
+        headers, method_flag, full_url, tmp, errfile, pidfile)
     os.execute(cmd)
 
     local handle = { closed = false, tmp = tmp, errfile = errfile, pidfile = pidfile }
