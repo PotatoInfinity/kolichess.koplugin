@@ -114,7 +114,7 @@ function LobbyWidget:refreshAccount()
         local ok, account = LichessClient.request("GET", "/api/account", { token = self.token })
         if ok and type(account) == "table" and account.id then
             self.parent.account = account
-            if self.account_btn then
+            if self.account_btn and self.account_btn.setText then
                 self.account_btn:setText(_("View Profile") .. "  -  " .. tostring(account.username))
             end
             self:setTokenStatus(nil)
