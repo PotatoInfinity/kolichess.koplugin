@@ -141,11 +141,16 @@ function LichessClient.requestAsync(method, path, opts, callback)
     if LichessClient.transport ~= "curl" then
         -- No curl: do a (blocking) request off the UI path via nextTick.
         -- curl is preferred so this is a rare fallback.
+        local handle = { closed = false }
+        function handle.cancel()
+            handle.closed = true
+        end
         UIManager:nextTick(function()
+            if handle.closed then return end
             local ok, body, status = LichessClient.request(method, path, opts)
-            if callback then callback(ok, body, status) end
+            if callback and not handle.closed then callback(ok, body, status) end
         end)
-        return { closed = true }
+        return handle
     end
 
     local shell = curlCommand(method, url, headers, opts.body)
@@ -157,6 +162,15 @@ function LichessClient.requestAsync(method, path, opts, callback)
         shell, out, done))
 
     local handle = { closed = false }
+    -- Cancel the background request: stop the poll loop and remove the
+    -- temp files. The detached curl child may still linger briefly, but it
+    -- can no longer wake the UI.
+    function handle.cancel()
+        if handle.closed then return end
+        handle.closed = true
+        pcall(os.remove, out)
+        pcall(os.remove, done)
+    end
     local function poll()
         if handle.closed then return end
         local df = io.open(done, "r")
