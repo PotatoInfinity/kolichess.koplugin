@@ -93,6 +93,7 @@ function LichessClient.requestLuaSocket(method, url, headers, body)
         method = method,
         headers = headers,
         sink = ltn12.sink.table(sink),
+        timeout = 15,
     }
     if body then
         req.source = ltn12.source.string(body)
@@ -110,7 +111,7 @@ function LichessClient.requestLuaSocket(method, url, headers, body)
 end
 
 function LichessClient.requestCurl(method, url, headers, body)
-    local cmd = { "curl", "-sS", "-f", "-L", "-X", method, "-A", "koreader-lichess/1.0" }
+    local cmd = { "curl", "-sS", "-f", "-L", "--max-time", "20", "-X", method, "-A", "koreader-lichess/1.0" }
     for k, v in pairs(headers or {}) do
         cmd[#cmd + 1] = "-H"
         cmd[#cmd + 1] = string.format("%s: %s", k, v)
@@ -170,46 +171,90 @@ function LichessClient.openStreamSocket(url, token, onData, onError)
         path = "/"
     end
 
-    local sock = socket.tcp()
-    sock:settimeout(10)
-    local ok, err = sock:connect(host, 443)
-    if not ok then
-        onError(_("Could not connect to lichess: ") .. tostring(err))
-        return nil
-    end
-    local tls_sock, terr = pcall(ssl.wrap, sock, {
-        mode = "client",
-        protocol = "any",
-        verify = "none",
-        options = { "all" },
-    })
-    if not tls_sock then
-        sock:close()
-        onError(_("TLS handshake failed: ") .. tostring(terr))
-        return nil
-    end
-    tls_sock:settimeout(0)
-    local hs_ok, hs_err = tls_sock:dohandshake()
-    if not hs_ok then
-        pcall(function() tls_sock:close() end)
-        onError(_("TLS handshake failed: ") .. tostring(hs_err))
-        return nil
-    end
-
-    local request = string.format(
-        "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nAccept: application/x-ndjson\r\nConnection: close\r\nUser-Agent: koreader-lichess/1.0\r\n\r\n",
-        path, host, token)
-    local w_ok, w_err = tls_sock:send(request)
-    if not w_ok then
-        pcall(function() tls_sock:close() end)
-        onError(_("Stream request failed: ") .. tostring(w_err))
-        return nil
-    end
-
     local handle = { closed = false }
+    local HTTP_TIMEOUT = 15
+    local deadline = os.time() + HTTP_TIMEOUT
+
+    local tls_sock = nil
     local http_body_started = false
 
-    local function step()
+    local function fail(msg)
+        handle.closed = true
+        pcall(function()
+            if tls_sock then tls_sock:close() end
+        end)
+        if onError then onError(msg) end
+    end
+
+    local function finish()
+        handle.closed = true
+        pcall(function()
+            if tls_sock then tls_sock:close() end
+        end)
+    end
+
+    local function startTls()
+        local ok_wrap, sock2 = pcall(ssl.wrap, sock, {
+            mode = "client",
+            protocol = "any",
+            verify = "none",
+            options = { "all" },
+        })
+        if not ok_wrap then
+            pcall(function() sock:close() end)
+            fail(_("TLS setup failed: ") .. tostring(sock2))
+            return
+        end
+        tls_sock = sock2
+        tls_sock:settimeout(0)
+        handshakeStep()
+    end
+
+    local function connectStep()
+        if handle.closed then return end
+        -- With a 0 timeout, LuaSocket connect() returns nil,"timeout"
+        -- while the connection is still being established.
+        local ok, err = sock:connect(host, 443)
+        if ok then
+            startTls()
+        elseif err == "timeout" then
+            if os.time() > deadline then
+                pcall(function() sock:close() end)
+                fail(_("Connection timed out."))
+            else
+                UIManager:scheduleIn(0.1, connectStep)
+            end
+        else
+            pcall(function() sock:close() end)
+            fail(_("Could not connect to lichess: ") .. tostring(err))
+        end
+    end
+
+    local function handshakeStep()
+        if handle.closed then return end
+        local hs_ok, hs_err = tls_sock:dohandshake()
+        if hs_ok then
+            local request = string.format(
+                "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nAccept: application/x-ndjson\r\nConnection: close\r\nUser-Agent: koreader-lichess/1.0\r\n\r\n",
+                path, host, token)
+            local w_ok, w_err = tls_sock:send(request)
+            if not w_ok then
+                fail(_("Stream request failed: ") .. tostring(w_err))
+                return
+            end
+            readStep()
+        elseif hs_err == "timeout" then
+            if os.time() > deadline then
+                fail(_("Connection timed out."))
+            else
+                UIManager:scheduleIn(0.1, handshakeStep)
+            end
+        else
+            fail(_("TLS handshake failed: ") .. tostring(hs_err or "unknown"))
+        end
+    end
+
+    local function readStep()
         if handle.closed then return end
         local line, err = tls_sock:receive("*l")
         if line then
@@ -223,11 +268,11 @@ function LichessClient.openStreamSocket(url, token, onData, onError)
                     onData(data)
                 end
             end
-            UIManager:scheduleIn(0.05, step)
+            UIManager:scheduleIn(0.05, readStep)
             return
         end
         if err == "timeout" then
-            UIManager:scheduleIn(0.2, step)
+            UIManager:scheduleIn(0.2, readStep)
             return
         end
         -- Connection closed by server or fatal error.
@@ -236,17 +281,23 @@ function LichessClient.openStreamSocket(url, token, onData, onError)
         else
             if onError then onError(tostring(err)) end
         end
-        handle.closed = true
-        pcall(function() tls_sock:close() end)
+        finish()
     end
+
+    -- Non-blocking connect: return immediately, poll via UIManager timers.
+    local sock = socket.tcp()
+    sock:settimeout(0)
+    UIManager:nextTick(connectStep)
 
     handle.close = function()
         if handle.closed then return end
         handle.closed = true
-        pcall(function() tls_sock:close() end)
+        pcall(function()
+            if tls_sock then tls_sock:close() end
+        end)
+        pcall(function() sock:close() end)
     end
 
-    UIManager:nextTick(step)
     return handle
 end
 

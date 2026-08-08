@@ -141,7 +141,7 @@ end
 
 function Kochess:handleEvent(event)
     if event.handler == "onKoliChessStart" then
-        return self:onCasualChessStart()
+        return self:showLobby()
     end
     return FrameContainer.handleEvent(self, event)
 end
@@ -161,7 +161,14 @@ function Kochess:showLobby()
     }
     lobby:show()
 end
-function Kochess:openPuzzles() if UIManager.isWidgetShown and UIManager:isWidgetShown(self) then UIManager:close(self, "full") end; self:closeStreams() self.clock_running = false; UIManager:show(Puzzles:new{ token = self.token }) end
+function Kochess:openPuzzles()
+    if UIManager.isWidgetShown and UIManager:isWidgetShown(self) then
+        UIManager:close(self, "full")
+    end
+    self:closeStreams()
+    self.clock_running = false
+    UIManager:show(Puzzles:new{ token = self.token, parent = self })
+end
 
 -- seek
 function Kochess:startSeek(opts)
@@ -185,13 +192,18 @@ function Kochess:startSeek(opts)
         color = opts.color,
         variant = "standard",
     }
-    self.seek_handle = Lichess.openStream(
-        BASE_URL .. "/api/stream/event",
-        token,
-        function(data) self:onEvent(data) end,
-        function(err) self:onStreamError("event", err) end
-    )
+    self.retry_count = 0
     UIManager:nextTick(function()
+        if self.status ~= "seeking" then return end
+        self.seek_handle = Lichess.openStream(
+            BASE_URL .. "/api/stream/event",
+            token,
+            function(data) self:onEvent(data) end,
+            function(err) self:onStreamError("event", err) end
+        )
+    end)
+    UIManager:nextTick(function()
+        if self.status ~= "seeking" then return end
         local ok, body, status = Lichess.request("POST", "/api/board/seek", { token = token, query = params })
         if not ok then
             self:setInfoString(_("Seek failed (status ") .. tostring(status) .. "). " .. tostring(body))
@@ -501,8 +513,9 @@ function Kochess:startClockTicker()
         local now = os.time()
         local dt = now - last
         last = now
-        if self.status == "started" then
-            if self:isMyTurn() then
+        if self.status == "started" and self.game then
+            local turn = self.game.turn()
+            if turn == "w" then
                 self.wtime = math.max(0, self.wtime - dt)
             else
                 self.btime = math.max(0, self.btime - dt)
@@ -607,7 +620,7 @@ function Kochess:buildGameLayout()
         height = line_h,
     }
 
-    local btn_w = math.floor((self.full_width - 2 * pad) / 3)
+    local btn_w = math.floor((self.full_width - 2 * pad) / 4)
     local resign_btn = ButtonWidget:new{
         text = _("Resign"), width = btn_w, height = toolbar_btn_h,
         padding = 0, margin = 0, bordersize = 0,
@@ -623,7 +636,12 @@ function Kochess:buildGameLayout()
         padding = 0, margin = 0, bordersize = 0,
         callback = function() self:onExitGame() end,
     }
-    local toolbar = HorizontalGroup:new{ resign_btn, draw_btn, lobby_btn }
+    local exit_btn = ButtonWidget:new{
+        text = _("✕"), width = btn_w, height = toolbar_btn_h,
+        padding = 0, margin = 0, bordersize = 0,
+        callback = function() self:onExitGame() end,
+    }
+    local toolbar = HorizontalGroup:new{ resign_btn, draw_btn, lobby_btn, exit_btn }
 
     local log_section = FrameContainer:new{
         background = BACKGROUND_COLOR,
@@ -654,17 +672,20 @@ function Kochess:buildGameLayout()
 end
 
 function Kochess:onExitGame()
-    if self.status == "started" then
-        UIManager:show(ConfirmBox:new{
-            text = _("Leave the game? It will continue on lichess."),
-            ok_text = _("Leave"),
-            ok_callback = function()
-                self:showLobby()
-            end,
-        })
-    else
+    if self.status == "idle" or self.status == "over" then
         self:showLobby()
+        return
     end
+    local text = (self.status == "started")
+        and _("Leave the game? It will continue on lichess.")
+        or _("Cancel the seek and return to the lobby?")
+    UIManager:show(ConfirmBox:new{
+        text = text,
+        ok_text = _("Leave"),
+        ok_callback = function()
+            self:showLobby()
+        end,
+    })
 end
 
 function Kochess:openPromotionDialog(f, t, c)
