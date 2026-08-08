@@ -84,6 +84,7 @@ local Kochess = FrameContainer:extend{
     game_retry_count = 0,
     game_connected = false,
     last_moves = "",
+    pgn_moves = {},
     wtime = 0,
     btime = 0,
     clock_running = false,
@@ -292,7 +293,7 @@ function Kochess:retryGameStream(game_id)
 end
 
 function Kochess:onStreamError(kind, err)
-    if not err then return end
+    -- err may be nil on a clean server-close (LuaSocket fallback transport).
     if kind == "event" and self.status == "seeking" and not self.game_id then
         self.retry_count = (self.retry_count or 0) + 1
         if self.retry_count > 3 then
@@ -345,6 +346,11 @@ function Kochess:onGameEvent(data)
     else
         local e = data.error
         if e then
+            -- Terminal stream error (e.g. game not found): stop retrying.
+            if self.game_watchdog then
+                self.game_watchdog:cancel()
+                self.game_watchdog = nil
+            end
             self:setInfoString(_("Stream error: ") .. tostring(e))
         end
     end
@@ -369,11 +375,54 @@ function Kochess:initGame(data)
 
     local players = data.players or {}
     local account_id = self.account and self.account.id
-    local white_id = players.white and players.white.user and players.white.user.id
-    self.my_color = (white_id and account_id and white_id == account_id) and Chess.WHITE or Chess.BLACK
+    local function playerId(color)
+        -- Object format: players.white / players.black
+        local p = type(players) == "table" and players[color]
+        if p and p.user and p.user.id then return p.user.id end
+        -- Array format: players = { { color = "white", user = ... }, ... }
+        if type(players) == "table" then
+            for _, pl in ipairs(players) do
+                if pl and pl.color == color and pl.user and pl.user.id then
+                    return pl.user.id
+                end
+            end
+        end
+        return nil
+    end
+    local white_id = playerId("white")
+    local black_id = playerId("black")
+    if account_id and white_id == account_id then
+        self.my_color = Chess.WHITE
+    elseif account_id and black_id == account_id then
+        self.my_color = Chess.BLACK
+    elseif account_id == nil then
+        -- Account unavailable: if exactly one side has a user id, that is us.
+        if white_id and not black_id then
+            self.my_color = Chess.BLACK
+        elseif black_id and not white_id then
+            self.my_color = Chess.WHITE
+        else
+            self.my_color = Chess.WHITE
+        end
+    else
+        self.my_color = Chess.WHITE
+    end
 
-    local me = players[self.my_color]
-    local opp = players[(self.my_color == Chess.WHITE) and "black" or "white"]
+    local function playerEntry(color)
+        if type(players) ~= "table" then return nil end
+        -- Object format
+        local p = players[color]
+        if p then return p end
+        -- Array format
+        for _, pl in ipairs(players) do
+            if pl and pl.color == color then return pl end
+        end
+        return nil
+    end
+    local my_color_str = (self.my_color == Chess.WHITE) and "white" or "black"
+    local opp_color_str = (self.my_color == Chess.WHITE) and "black" or "white"
+    local me = playerEntry(my_color_str)
+    local opp = playerEntry(opp_color_str)
     self.my_user = me and me.user or nil
     self.opponent = {
         name = (opp and opp.user and (opp.user.username or opp.user.name)) or _("Anonymous"),
@@ -381,6 +430,7 @@ function Kochess:initGame(data)
     }
 
     self.last_moves = ""
+    self.pgn_moves = {}
     self.draw_offered = false
     self.opponent_draw_offer = false
     self.move_pending = false
@@ -425,17 +475,34 @@ function Kochess:onGameState(state)
     self:updateBoardEnabled()
 end
 
+function Kochess:applyUciMove(uci)
+    local m = self.game.move{
+        from = uci:sub(1, 2),
+        to = uci:sub(3, 4),
+        promotion = uci:match("[qrbn]$") and uci:sub(5, 5) or nil,
+    }
+    if m and m.san then
+        table.insert(self.pgn_moves, m.san)
+    end
+    return m
+end
+
 function Kochess:syncMoves(moves_uci)
     if moves_uci == self.last_moves then return end
-    self.last_moves = moves_uci
-    self.game.reset()
-    for uci in moves_uci:gmatch("[a-h][1-8][a-h][1-8][qrbn]?") do
-        if uci:match("[qrbn]$") then
-            self.game.move{ from = uci:sub(1, 2), to = uci:sub(3, 4), promotion = uci:sub(5, 5) }
-        else
-            self.game.move{ from = uci:sub(1, 2), to = uci:sub(3, 4) }
-        end
+    local known = self.last_moves
+    local new_part = moves_uci
+    if known ~= "" and moves_uci:sub(1, #known) == known then
+        -- Only the tail is new: apply incrementally (fast).
+        new_part = moves_uci:sub(#known + 1):gsub("^%s+", "")
+    else
+        -- First sync or divergence: rebuild from scratch.
+        self.pgn_moves = {}
+        self.game.reset()
     end
+    for uci in new_part:gmatch("[a-h][1-8][a-h][1-8][qrbn]?") do
+        self:applyUciMove(uci)
+    end
+    self.last_moves = moves_uci
     self.board:updateBoard()
     self:updatePgnLog()
 end
@@ -632,10 +699,11 @@ function Kochess:setInfoString(text)
 end
 
 function Kochess:updatePgnLog()
-    if not (self.game and self.pgn_widget) then return end
-    local moves = self.game:history()
+    if not self.pgn_widget then return end
+    -- Build from cached SANs (appended during sync) - no expensive history()
+    -- rebuild / SAN regeneration on every move.
     local txt = ""
-    for i, m in ipairs(moves) do
+    for i, m in ipairs(self.pgn_moves or {}) do
         if i % 2 == 1 then txt = txt .. " " .. (math.floor(i / 2) + 1) .. "." end
         txt = txt .. " " .. m
     end

@@ -158,7 +158,7 @@ function LichessClient.requestAsync(method, path, opts, callback)
         if handle.closed then return end
         local df = io.open(done, "r")
         if not df then
-            UIManager:scheduleIn(0.15, poll)
+            UIManager:scheduleIn(0.25, poll)
             return
         end
         df:close()
@@ -399,6 +399,9 @@ function LichessClient.openStreamSocket(url, token, onData, onError)
     -- Non-blocking connect: return immediately, poll via UIManager timers.
     local sock = socket.tcp()
     sock:settimeout(0)
+    -- OS-level keepalive so a silently dropped connection eventually errors
+    -- instead of hanging forever on the LuaSocket fallback transport.
+    pcall(function() sock:setoption("keepalive", true) end)
     UIManager:nextTick(connectStep)
 
     handle.close = function()
@@ -426,6 +429,7 @@ function LichessClient.openStreamCurl(url, token, onData, onError)
     local handle = { closed = false, tmp = tmp, errfile = errfile, pidfile = pidfile }
     local size = 0
     local buffer = ""
+    local poll_count = 0
 
     local function cleanup()
         pcall(os.remove, tmp)
@@ -490,7 +494,9 @@ function LichessClient.openStreamCurl(url, token, onData, onError)
 
         -- If curl has exited, the stream is over (connection failed before
         -- any data, or the server closed the connection after data flowed).
-        if not handle.closed and not curlAlive() then
+        -- curlAlive() spawns a subprocess, so only check it ~once per second
+        -- (every 5th 0.2s poll) instead of on every poll.
+        if not handle.closed and poll_count % 5 == 0 and not curlAlive() then
             if size == 0 then
                 fail(_("Stream connection failed."))
             else
@@ -502,6 +508,7 @@ function LichessClient.openStreamCurl(url, token, onData, onError)
         end
 
         if not handle.closed then
+            poll_count = poll_count + 1
             UIManager:scheduleIn(0.2, poll)
         end
     end
