@@ -68,15 +68,13 @@ function PuzzleScreen:setInfo(text)
 end
 
 function PuzzleScreen:fetchPuzzle()
-    if not self.token then
-        self:setInfo(_("No token.txt found - puzzles need a lichess token."))
-        return
-    end
+    -- Puzzles are public: no token is sent, so each anonymous request seeds
+    -- a fresh random puzzle (authenticated requests pin the account's
+    -- per-user sequencer, which returns the same puzzle every time).
     self._fetching = true
     self:setInfo(_("Loading puzzle..."))
     local LichessClient = require("lichessclient")
     LichessClient.requestAsync("GET", "/api/puzzle/next", {
-        token = self.token,
         query = { puzzleId = "random" },
     }, function(ok, data)
         if not self._fetching then return end
