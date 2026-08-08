@@ -456,7 +456,11 @@ function LichessClient.openStreamCurl(url, token, onData, onError)
         local pid = (f:read("*l") or ""):gsub("%s+", "")
         f:close()
         if pid == "" then return true end
-        return os.execute('kill -0 ' .. pid .. ' 2>/dev/null') == true
+        -- os.execute returns a numeric exit status on LuaJIT (Lua 5.1):
+        -- 0 means the process is alive, non-zero means it has exited.
+        -- Some Lua builds return true/nil instead, so accept both forms.
+        local ok = os.execute('kill -0 ' .. pid .. ' 2>/dev/null')
+        return ok == 0 or ok == true
     end
 
     local function poll()
