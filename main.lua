@@ -240,6 +240,11 @@ end
 function Kochess:onStreamError(kind, err)
     if not err then return end
     if kind == "event" and self.status == "seeking" and not self.game_id then
+        self.retry_count = (self.retry_count or 0) + 1
+        if self.retry_count > 3 then
+            self:setInfoString(_("Cannot connect to lichess. Please try again."))
+            return
+        end
         self:setInfoString(_("Event stream error - retrying..."))
         UIManager:scheduleIn(3, function()
             if self.status == "seeking" and not self.game_id then

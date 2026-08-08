@@ -103,11 +103,17 @@ end
 
 function PuzzleScreen:buildGameFromPgn()
     local game = Chess:new()
-    game.load_pgn(self.initial_pgn)
-    -- The puzzle starts after `initial_ply` half-moves: undo any moves
-    -- beyond that point so the board shows the puzzle position.
+    if not game.load_pgn(self.initial_pgn) then
+        return nil
+    end
+    -- initialPly is the 1-indexed ply number of the player's first
+    -- puzzle move. The puzzle position is reached after initialPly-1
+    -- plies, so undo any moves beyond that point.
     local all_moves = game:history()
-    local to_undo = #all_moves - self.initial_ply
+    local to_undo = #all_moves - (self.initial_ply - 1)
+    if to_undo < 0 then
+        return nil
+    end
     for _ = 1, to_undo do
         game.undo()
     end
@@ -116,12 +122,17 @@ end
 
 function PuzzleScreen:initPuzzle()
     self.game = self:buildGameFromPgn()
+    if not self.game then
+        self:setInfo(_("Could not build the puzzle position."))
+        return
+    end
     self.game.set_human(Chess.WHITE, true)
     self.game.set_human(Chess.BLACK, true)
 
     -- The player always plays the side to move in the puzzle.
-    -- initialPly even -> White to move; odd -> Black to move.
-    self.my_color = (self.initial_ply % 2 == 0) and Chess.WHITE or Chess.BLACK
+    -- initialPly odd -> White to move (player is White);
+    -- initialPly even -> Black to move (player is Black).
+    self.my_color = (self.initial_ply % 2 == 1) and Chess.WHITE or Chess.BLACK
     self.solution_idx = 0
     self.my_turn = true
 
@@ -139,6 +150,10 @@ end
 function PuzzleScreen:restartPuzzle()
     if not self.game then return end
     self.game = self:buildGameFromPgn()
+    if not self.game then
+        self:setInfo(_("Could not rebuild the puzzle position."))
+        return
+    end
     self.game.set_human(Chess.WHITE, true)
     self.game.set_human(Chess.BLACK, true)
     self.solution_idx = 0

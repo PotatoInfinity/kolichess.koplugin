@@ -114,7 +114,10 @@ function LichessClient.requestCurl(method, url, headers, body)
     local cmd = { "curl", "-sS", "-f", "-L", "--max-time", "20", "-X", method, "-A", "koreader-lichess/1.0" }
     for k, v in pairs(headers or {}) do
         cmd[#cmd + 1] = "-H"
-        cmd[#cmd + 1] = string.format("%s: %s", k, v)
+        -- Quote the header value so curl receives it as a single argument
+        -- ("Accept: application/json" would otherwise be split into two).
+        local escaped = tostring(v):gsub('"', '\\"')
+        cmd[#cmd + 1] = string.format('"%s: %s"', k, escaped)
     end
     if body then
         cmd[#cmd + 1] = "--data-binary"
@@ -212,21 +215,29 @@ function LichessClient.openStreamSocket(url, token, onData, onError)
 
     local function connectStep()
         if handle.closed then return end
-        -- With a 0 timeout, LuaSocket connect() returns nil,"timeout"
-        -- while the connection is still being established.
+        -- Non-blocking connect: the first connect() call returns
+        -- nil,"timeout" while the connection is in progress. Once the
+        -- TCP handshake completes, getpeername() returns the peer.
         local ok, err = sock:connect(host, 443)
         if ok then
             startTls()
-        elseif err == "timeout" then
-            if os.time() > deadline then
-                pcall(function() sock:close() end)
-                fail(_("Connection timed out."))
-            else
-                UIManager:scheduleIn(0.1, connectStep)
-            end
-        else
+            return
+        end
+        local _, peer = sock:getpeername()
+        if peer then
+            startTls()
+            return
+        end
+        if err ~= "timeout" then
             pcall(function() sock:close() end)
             fail(_("Could not connect to lichess: ") .. tostring(err))
+            return
+        end
+        if os.time() > deadline then
+            pcall(function() sock:close() end)
+            fail(_("Connection timed out."))
+        else
+            UIManager:scheduleIn(0.1, connectStep)
         end
     end
 

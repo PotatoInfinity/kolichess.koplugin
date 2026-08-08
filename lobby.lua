@@ -149,7 +149,12 @@ function LobbyWidget:showProfile()
         for _, name in ipairs({ "bullet", "blitz", "rapid", "classical" }) do
             local p = perfs[name]
             if p and p.rating then
-                lines[#lines + 1] = string.format("%s: %d", name:sub(1, 1):upper() .. name:sub(2), p.rating)
+                local label = string.format("%s: %d", name:sub(1, 1):upper() .. name:sub(2), p.rating)
+                if p.prov then label = label .. "?" end
+                if p.games and p.games > 0 then
+                    label = label .. string.format(" (%d games)", p.games)
+                end
+                lines[#lines + 1] = label
             end
         end
         if #lines == 0 then lines[#lines + 1] = _("Account loaded.") end
