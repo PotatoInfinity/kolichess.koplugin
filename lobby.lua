@@ -106,28 +106,18 @@ function LobbyWidget:markDirty()
     UIManager:setDirty(self, "ui")
 end
 
-function LobbyWidget:setTokenStatus(text, color)
-    if not self.token_status then return end
-    self.token_status:setText(text)
-    self.token_status.color = color or Blitbuffer.COLOR_BLACK
-    UIManager:setDirty(self.dialog, "ui")
-end
-
 function LobbyWidget:refreshAccount()
+    if not self.token then return end
     local LichessClient = require("lichessclient")
     UIManager:nextTick(function()
         if not self.token then return end
         local ok, account = LichessClient.request("GET", "/api/account", { token = self.token })
         if ok and type(account) == "table" and account.id then
             self.parent.account = account
-            local label = "Token OK: " .. tostring(account.username)
-            local perfs = account.perfs or {}
-            for _, name in ipairs({ "bullet", "blitz", "rapid", "classical" }) do
-                if perfs[name] and perfs[name].rating then
-                    label = label .. string.format("  [%s %d]", name, perfs[name].rating)
-                end
+            if self.account_btn then
+                self.account_btn:setText(_("View Profile") .. "  -  " .. tostring(account.username))
             end
-            self:setTokenStatus(label, Blitbuffer.COLOR_BLACK)
+            self:setTokenStatus(nil)
         else
             self.parent.account = nil
             self:setTokenStatus(_("Token invalid or network error"), Blitbuffer.COLOR_RED)
@@ -135,28 +125,71 @@ function LobbyWidget:refreshAccount()
     end)
 end
 
+function LobbyWidget:setTokenStatus(text, color)
+    if not self.token_status then return end
+    self.token_status:setText(text or "")
+    self.token_status.color = color or Blitbuffer.COLOR_RED
+    UIManager:setDirty(self.dialog, "ui")
+end
+
+function LobbyWidget:showProfile()
+    local a = self.parent.account
+    local lines = {}
+    if not a then
+        lines[#lines + 1] = _("Not logged in yet - check network/token.")
+    else
+        if a.username then lines[#lines + 1] = _("Username: ") .. tostring(a.username) end
+        if a.title then lines[#lines + 1] = _("Title: ") .. tostring(a.title) end
+        if a.patron then lines[#lines + 1] = _("Patron") end
+        if a.createdAt then
+            local y = os.date("*t", math.floor(a.createdAt / 1000))
+            if y and y.year then lines[#lines + 1] = _("Member since: ") .. tostring(y.year) end
+        end
+        local perfs = a.perfs or {}
+        for _, name in ipairs({ "bullet", "blitz", "rapid", "classical" }) do
+            local p = perfs[name]
+            if p and p.rating then
+                lines[#lines + 1] = string.format("%s: %d", name:sub(1, 1):upper() .. name:sub(2), p.rating)
+            end
+        end
+        if #lines == 0 then lines[#lines + 1] = _("Account loaded.") end
+    end
+    UIManager:show(InfoMessage:new{
+        text = table.concat(lines, "\n"),
+        show_animation = false,
+    })
+end
+
 function LobbyWidget:buildTokenRow()
     local w = self.dialog.element_width
-    local color = Blitbuffer.COLOR_BLACK
-    local label
-    if self.token then
-        label = _("Token: found") .. "  [i] Instructions"
-    else
-        label = _("WARNING: no token.txt found") .. "  [i] Instructions"
-        color = Blitbuffer.COLOR_RED
+    local text = "Token: found"
+    if not self.token then
+        text = "WARNING: no token.txt found"
     end
     self.token_status = TextWidget:new{
-        text = label, face = Font:getFace("smallinfofont"), color = color,
+        text = "", face = Font:getFace("smallinfofont"), color = Blitbuffer.COLOR_RED,
         width = w, truncate_left = true, max_width = w,
     }
-    self.info_button = ButtonWidget:new{
-        text = _("i"), width = Screen:scaleBySize(30), radius = Size.radius.button,
+    local btn_h = Screen:scaleBySize(34)
+    self.account_btn = ButtonWidget:new{
+        text = text,
+        width = w,
+        height = btn_h,
+        radius = Size.radius.button,
         padding = Size.padding.small,
         callback = function()
-            UIManager:show(InfoMessage:new{ text = TOKEN_HELP, show_animation = false })
+            if self.token then
+                self:refreshAccount()
+                self:showProfile()
+            else
+                UIManager:show(InfoMessage:new{ text = TOKEN_HELP, show_animation = false })
+            end
         end,
     }
-    self.token_row = HorizontalGroup:new{ spacing = Size.padding.small, self.token_status, self.info_button }
+    -- The button does all the work now; token row is just the button +
+    -- an invisible error line for token problems.
+    self.token_row = HorizontalGroup:new{ spacing = Size.padding.small, self.token_status }
+    self.token_row_btn = self.account_btn
 end
 
 function LobbyWidget:currentTcDescription()
@@ -301,7 +334,7 @@ end
 function LobbyWidget:startGame()
     if not self.token then
         UIManager:show(InfoMessage:new{
-            text = _("No token found.\n\nCreate token.txt in the plugin folder.\nPress [i] for instructions."),
+            text = _("No token found.\n\nCreate token.txt in the plugin folder.\nTap the account button at the top for instructions."),
             show_animation = false,
         })
         return
@@ -324,6 +357,8 @@ function LobbyWidget:assembleContent()
             align = "left",
             D.title_bar,
             VerticalSpan:new{ width = Size.padding.large },
+            CenterContainer:new{ dimen = Geometry:new{ w = D.width, h = self.account_btn:getSize().h }, self.account_btn },
+            VerticalSpan:new{ width = Size.padding.small },
             CenterContainer:new{ dimen = Geometry:new{ w = D.width, h = self.token_row:getSize().h }, self.token_row },
             VerticalSpan:new{ width = Size.padding.large },
             CenterContainer:new{ dimen = Geometry:new{ w = D.width, h = self.time_group:getSize().h }, self.time_group },

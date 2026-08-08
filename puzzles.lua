@@ -1,5 +1,6 @@
 -- Lichess puzzle training screen.
--- Daily puzzle: position from FEN header, player solves against solution[].
+-- Loads a general puzzle from the lichess API, builds the board from the
+-- game PGN + initialPly, and lets the player solve the puzzle.
 
 local Device = require("device")
 local Screen = Device.screen
@@ -13,13 +14,13 @@ local VerticalGroup = require("ui/widget/verticalgroup")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local ButtonWidget = require("ui/widget/button")
 local TitleBarWidget = require("ui/widget/titlebar")
+local ConfirmBox = require("ui/widget/confirmbox")
 local _ = require("gettext")
 
 local Chess = require("chessgame")
 local Board = require("chessboard")
 
 local BACKGROUND_COLOR = Blitbuffer.COLOR_WHITE
-local DEFAULT_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 local PuzzleScreen = FrameContainer:extend{
     name = "lichess_puzzle",
@@ -38,7 +39,9 @@ local PuzzleScreen = FrameContainer:extend{
     solution = {},
     solution_idx = 0,
     my_turn = true,
-    initial_fen = nil,
+    my_color = nil,
+    initial_pgn = "",
+    initial_ply = 0,
 }
 
 function PuzzleScreen:onCloseWidget()
@@ -48,7 +51,7 @@ end
 function PuzzleScreen:init()
     self.dimensions = Geometry:new{ w = self.full_width, h = self.full_height }
     self.covers_fullscreen = true
-    self:setInfo(_("Loading daily puzzle..."))
+    self:setInfo(_("Loading puzzle..."))
     self:buildLayout()
     self:fetchPuzzle()
 end
@@ -64,67 +67,85 @@ function PuzzleScreen:setInfo(text)
     UIManager:setDirty(self, "ui")
 end
 
-function PuzzleScreen:extractFen(pgn)
-    return pgn:match('%[FEN "([^"]+)"%]')
-end
-
 function PuzzleScreen:fetchPuzzle()
     if not self.token then
         self:setInfo(_("No token.txt found - puzzles need a lichess token."))
         return
     end
+    self._fetching = true
+    self:setInfo(_("Loading puzzle..."))
     local LichessClient = require("lichessclient")
     UIManager:nextTick(function()
-        local ok, data = LichessClient.request("GET", "/api/puzzle/daily", { token = self.token })
+        if not self._fetching then return end
+        local ok, data = LichessClient.request("GET", "/api/puzzle/next", {
+            token = self.token,
+            query = { puzzleId = "random" },
+        })
         if not ok or type(data) ~= "table" or not data.game then
-            self:setInfo(_("Could not fetch daily puzzle. Check network/token."))
+            self:setInfo(_("Could not fetch a puzzle. Check network/token."))
+            self._fetching = nil
+            return
+        end
+        local sol = (data.puzzle and data.puzzle.solution) or {}
+        if #sol == 0 then
+            self:setInfo(_("Puzzle has no solution."))
+            self._fetching = nil
             return
         end
         self.puzzle = data
-        self.solution = data.puzzle and data.puzzle.solution or {}
-        if #self.solution == 0 then
-            self:setInfo(_("Puzzle has no solution."))
-            return
-        end
+        self.solution = sol
+        self.initial_pgn = data.game.pgn or ""
+        self.initial_ply = tonumber(data.puzzle.initialPly) or 0
+        self._fetching = nil
         self:initPuzzle()
     end)
 end
 
-function PuzzleScreen:initPuzzle()
-    self.game = Chess:new()
-    self.initial_fen = self:extractFen(self.puzzle.game and self.puzzle.game.pgn or "")
-    if self.initial_fen then
-        self.game.load(self.initial_fen)
-    else
-        self.game.reset()
+function PuzzleScreen:buildGameFromPgn()
+    local game = Chess:new()
+    game.load_pgn(self.initial_pgn)
+    -- The puzzle starts after `initial_ply` half-moves: undo any moves
+    -- beyond that point so the board shows the puzzle position.
+    local all_moves = game:history()
+    local to_undo = #all_moves - self.initial_ply
+    for _ = 1, to_undo do
+        game.undo()
     end
+    return game
+end
+
+function PuzzleScreen:initPuzzle()
+    self.game = self:buildGameFromPgn()
     self.game.set_human(Chess.WHITE, true)
     self.game.set_human(Chess.BLACK, true)
 
+    -- The player always plays the side to move in the puzzle.
+    -- initialPly even -> White to move; odd -> Black to move.
+    self.my_color = (self.initial_ply % 2 == 0) and Chess.WHITE or Chess.BLACK
     self.solution_idx = 0
     self.my_turn = true
 
-    -- Bind the fresh game to the already-built board and re-init it.
     self.board.game = self.game
     self.board.enabled = true
-    self.board.fen = nil
-    self.board:setFlipped(false)
-    self.board:init()
+    self.board:setFlipped(self.my_color == Chess.BLACK)
     self.board:updateBoard()
     self:setInfo(_("Solve the puzzle. Your move:"))
 end
 
 function PuzzleScreen:newPuzzle()
-    self:setInfo(_("Loading daily puzzle..."))
     self:fetchPuzzle()
 end
 
 function PuzzleScreen:restartPuzzle()
     if not self.game then return end
-    self.game.load(self.initial_fen or DEFAULT_FEN)
+    self.game = self:buildGameFromPgn()
+    self.game.set_human(Chess.WHITE, true)
+    self.game.set_human(Chess.BLACK, true)
     self.solution_idx = 0
     self.my_turn = true
+    self.board.game = self.game
     self.board.enabled = true
+    self.board:setFlipped(self.my_color == Chess.BLACK)
     self.board:updateBoard()
     self:setInfo(_("Solve the puzzle. Your move:"))
 end
@@ -136,7 +157,7 @@ function PuzzleScreen:buildLayout()
         subtitle = self.info_text,
         left_icon = "appbar.close",
         left_icon_tap_callback = function()
-            UIManager:close(self)
+            self:onExit()
         end,
     }
 
@@ -151,11 +172,12 @@ function PuzzleScreen:buildLayout()
         show_selected = true,
     }
 
-    local big = math.floor(self.full_width / 2) - Size.padding.large
+    local big = math.floor((self.full_width - 2 * Size.padding.large) / 3)
     local btn_h = Screen:scaleBySize(34)
     local toolbar = HorizontalGroup:new{
         ButtonWidget:new{ text = _("New Puzzle"), width = big, height = btn_h, padding = 0, border = 0, callback = function() self:newPuzzle() end },
         ButtonWidget:new{ text = _("Restart"), width = big, height = btn_h, padding = 0, border = 0, callback = function() self:restartPuzzle() end },
+        ButtonWidget:new{ text = _("✕"), width = big, height = btn_h, padding = 0, border = 0, callback = function() self:onExit() end },
     }
 
     self.info_widget = require("ui/widget/textboxwidget"):new{
@@ -177,6 +199,20 @@ function PuzzleScreen:buildLayout()
     self[1] = vgroup
 end
 
+function PuzzleScreen:onExit()
+    UIManager:show(ConfirmBox:new{
+        text = _("Leave puzzles and return to the lobby?"),
+        ok_text = _("Leave"),
+        ok_callback = function()
+            local parent = self.parent
+            UIManager:close(self)
+            if parent and parent.showLobby then
+                parent:showLobby()
+            end
+        end,
+    })
+end
+
 function PuzzleScreen:uciFromMove(from, to, promotion)
     return from .. to .. (promotion or "")
 end
@@ -191,17 +227,17 @@ function PuzzleScreen:applyUci(uci)
     if m then
         self.board:updateBoard()
     end
+    return m
 end
 
 function PuzzleScreen:onMove(move)
     if not self.my_turn or not self.game then return end
     if #self.solution == 0 then return end
+    if self.solution_idx >= #self.solution then return end
 
     local uci = self:uciFromMove(move.from, move.to, move.promotion)
     if uci ~= self.solution[self.solution_idx + 1] then
-        self.game.load(self.initial_fen or DEFAULT_FEN)
-        self.solution_idx = 0
-        self.board:updateBoard()
+        self:restartPuzzle()
         self:setInfo(_("Wrong move. Try again."))
         return
     end
@@ -217,19 +253,20 @@ function PuzzleScreen:onMove(move)
     end
 
     -- Next solution move is the opponent's reply: auto-play it.
-    local opp_uci = self.solution[self.solution_idx + 1]
-    self.solution_idx = self.solution_idx + 1
     self.my_turn = false
     self.board.enabled = false
+    local opp_uci = self.solution[self.solution_idx + 1]
     UIManager:nextTick(function()
+        if not self.game then return end
+        self.solution_idx = self.solution_idx + 1
         self:applyUci(opp_uci)
-        self.my_turn = true
-        self.board.enabled = true
         if self.solution_idx >= #self.solution then
             self.my_turn = false
             self.board.enabled = false
             self:setInfo(_("Puzzle solved!"))
         else
+            self.my_turn = true
+            self.board.enabled = true
             self:setInfo(_("Your move:"))
         end
     end)
