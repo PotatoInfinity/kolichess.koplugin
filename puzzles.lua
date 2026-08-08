@@ -69,31 +69,38 @@ function PuzzleScreen:setInfo(text)
 end
 
 function PuzzleScreen:fetchPuzzle()
-    -- Puzzles are public: no token is sent, so each anonymous request seeds
-    -- a fresh random puzzle (authenticated requests pin the account's
-    -- per-user sequencer, which returns the same puzzle every time).
+    -- Authenticated /api/puzzle/next is a per-user sequencer: it returns the
+    -- same puzzle until a round result is posted, so it is useless for
+    -- repeated "New Puzzle" taps. The batch endpoint (token optional,
+    -- puzzle:read scope) returns a fresh random sample of puzzles on every
+    -- call and is cheaper for logged-in users (rate-limit cost nb/3 instead
+    -- of 5 per anonymous /next request).
     self._fetching = true
     self:setInfo(_("Loading puzzle..."))
     local LichessClient = require("lichessclient")
-    LichessClient.requestAsync("GET", "/api/puzzle/next", {
-        query = { puzzleId = "random" },
-    }, function(ok, data)
+    local opts = { query = { angle = "mix", nb = "3" } }
+    if self.token then
+        opts.token = self.token
+    end
+    LichessClient.requestAsync("GET", "/api/puzzle/batch/mix", opts, function(ok, data)
         if not self._fetching then return end
-        if not ok or type(data) ~= "table" or not data.game then
+        -- Batch entries have the same {game, puzzle} shape as /api/puzzle/next.
+        local entry = (type(data) == "table" and data.puzzles and data.puzzles[1]) or nil
+        if not ok or not entry or not entry.game or not entry.puzzle then
             self:setInfo(_("Could not fetch a puzzle. Check network/token."))
             self._fetching = nil
             return
         end
-        local sol = (data.puzzle and data.puzzle.solution) or {}
+        local sol = entry.puzzle.solution or {}
         if #sol == 0 then
             self:setInfo(_("Puzzle has no solution."))
             self._fetching = nil
             return
         end
-        self.puzzle = data
+        self.puzzle = entry
         self.solution = sol
-        self.initial_pgn = data.game.pgn or ""
-        self.initial_ply = tonumber(data.puzzle.initialPly) or 0
+        self.initial_pgn = entry.game.pgn or ""
+        self.initial_ply = tonumber(entry.puzzle.initialPly) or 0
         self._fetching = nil
         self:initPuzzle()
     end)

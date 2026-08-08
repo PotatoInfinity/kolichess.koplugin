@@ -96,7 +96,9 @@ local function curlCommand(method, url, headers, body)
         cmd[#cmd + 1] = "--data-binary"
         cmd[#cmd + 1] = body
     end
-    cmd[#cmd + 1] = url
+    -- Quote the URL: query strings contain &, which the shell would
+    -- otherwise treat as a background operator and split the command.
+    cmd[#cmd + 1] = string.format('"%s"', tostring(url):gsub('"', '\\"'))
     return table.concat(cmd, " ")
 end
 
@@ -224,7 +226,9 @@ function LichessClient.requestCurl(method, url, headers, body)
         cmd[#cmd + 1] = "--data-binary"
         cmd[#cmd + 1] = body
     end
-    cmd[#cmd + 1] = url
+    -- Quote the URL: query strings contain &, which the shell would
+    -- otherwise treat as a background operator and split the command.
+    cmd[#cmd + 1] = string.format('"%s"', tostring(url):gsub('"', '\\"'))
     local shell_cmd = table.concat(cmd, " ")
     local f = io.popen(shell_cmd .. " 2>/dev/null")
     if not f then return false, _("Could not launch curl."), 0 end
