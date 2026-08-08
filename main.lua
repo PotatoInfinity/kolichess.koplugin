@@ -266,12 +266,21 @@ function Kochess:armGameWatchdog(game_id)
         self.game_watchdog:cancel()
         self.game_watchdog = nil
     end
-    -- If the stream hasn't delivered gameFull within 5s, force a reconnection.
-    -- Lichess aborts games when the player does not connect in time.
-    self.game_watchdog = UIManager:scheduleIn(5, function()
+    -- Lichess aborts games when the board client does not connect in time
+    -- (about 30s). On slow connections the TLS handshake alone can take
+    -- 10-20s, so use a generous window. Crucially, never kill an attempt
+    -- that is still alive: a slow-but-connecting stream must be allowed to
+    -- finish. Only reconnect when the current attempt has actually failed
+    -- (closed), otherwise simply keep waiting.
+    self.game_watchdog = UIManager:scheduleIn(15, function()
         self.game_watchdog = nil
         if self.status == "seeking" and self.game_id == game_id and not self.game_connected then
-            self:retryGameStream(game_id)
+            if self.game_handle and not self.game_handle.closed then
+                -- Attempt still connecting/streaming: keep waiting.
+                self:armGameWatchdog(game_id)
+            else
+                self:retryGameStream(game_id)
+            end
         end
     end)
 end
@@ -373,24 +382,46 @@ function Kochess:initGame(data)
     self.game.set_human(Chess.WHITE, true)
     self.game.set_human(Chess.BLACK, true)
 
-    local players = data.players or {}
     local account_id = self.account and self.account.id
-    local function playerId(color)
-        -- Object format: players.white / players.black
-        local p = type(players) == "table" and players[color]
-        if p and p.user and p.user.id then return p.user.id end
-        -- Array format: players = { { color = "white", user = ... }, ... }
-        if type(players) == "table" then
-            for _, pl in ipairs(players) do
-                if pl and pl.color == color and pl.user and pl.user.id then
-                    return pl.user.id
-                end
+
+    -- The Board API sends gameFull with top-level white/black player objects:
+    --   { "white": { "id": "bobby", "name": "Bobby", "rating": 1751 }, ... }
+    -- (no "players" array, no nested "user"). The bot API / other formats may
+    -- use players = { { color, user = { id, username } } }, so support both.
+    local function playerFor(data, color)
+        if type(data) ~= "table" then return nil end
+        -- Top-level white/black (Board API)
+        local p = data[color]
+        if type(p) == "table" then return p end
+        -- players.white / players.black object form
+        if type(data.players) == "table" and type(data.players[color]) == "table" then
+            return data.players[color]
+        end
+        -- players = { { color = "white", ... }, ... } array form
+        if type(data.players) == "table" then
+            for _, pl in ipairs(data.players) do
+                if pl and pl.color == color then return pl end
             end
         end
         return nil
     end
-    local white_id = playerId("white")
-    local black_id = playerId("black")
+
+    local function playerId(p)
+        if not p then return nil end
+        if p.user and p.user.id then return p.user.id end
+        return p.id or nil
+    end
+
+    local function playerName(p)
+        if not p then return nil end
+        if p.user then return p.user.username or p.user.name end
+        return p.username or p.name or nil
+    end
+
+    local white_player = playerFor(data, "white")
+    local black_player = playerFor(data, "black")
+    local white_id = playerId(white_player)
+    local black_id = playerId(black_player)
     if account_id and white_id == account_id then
         self.my_color = Chess.WHITE
     elseif account_id and black_id == account_id then
@@ -408,24 +439,13 @@ function Kochess:initGame(data)
         self.my_color = Chess.WHITE
     end
 
-    local function playerEntry(color)
-        if type(players) ~= "table" then return nil end
-        -- Object format
-        local p = players[color]
-        if p then return p end
-        -- Array format
-        for _, pl in ipairs(players) do
-            if pl and pl.color == color then return pl end
-        end
-        return nil
-    end
     local my_color_str = (self.my_color == Chess.WHITE) and "white" or "black"
     local opp_color_str = (self.my_color == Chess.WHITE) and "black" or "white"
-    local me = playerEntry(my_color_str)
-    local opp = playerEntry(opp_color_str)
-    self.my_user = me and me.user or nil
+    local me = playerFor(data, my_color_str)
+    local opp = playerFor(data, opp_color_str)
+    self.my_user = me or nil
     self.opponent = {
-        name = (opp and opp.user and (opp.user.username or opp.user.name)) or _("Anonymous"),
+        name = playerName(opp) or _("Anonymous"),
         rating = (opp and opp.rating) or nil,
     }
 
@@ -505,10 +525,6 @@ function Kochess:syncMoves(moves_uci)
     self.last_moves = moves_uci
     self.board:updateBoard()
     self:updatePgnLog()
-end
-
-function Kochess:myColorStr()
-    return (self.my_color == Chess.BLACK) and "b" or "w"
 end
 
 function Kochess:isMyTurn()
@@ -601,7 +617,11 @@ function Kochess:handleGameOver(state)
     self:syncMoves(state.moves or self.last_moves)
 
     local winner = state.winner
-    local me_won = winner and winner == self:myColorStr()
+    -- state.winner is "white"/"black" (full color name), while myColorStr()
+    -- returns "w"/"b" - compare against the Chess color constants instead.
+    local winner_color = (winner == "white") and Chess.WHITE
+        or (winner == "black") and Chess.BLACK or nil
+    local me_won = winner_color and winner_color == self.my_color
     local reason = TERMINATION_TEXT[state.status] or state.status
     local text
     if winner then
@@ -629,9 +649,16 @@ function Kochess:handleGameOver(state)
 end
 
 function Kochess:myName()
-    return (self.account and self.account.username)
-        or (self.my_user and (self.my_user.username or self.my_user.name))
-        or _("Me")
+    if self.account and self.account.username then
+        return self.account.username
+    end
+    if self.my_user then
+        if self.my_user.user then
+            return self.my_user.user.username or self.my_user.user.name
+        end
+        return self.my_user.username or self.my_user.name
+    end
+    return _("Me")
 end
 
 function Kochess:myRating()

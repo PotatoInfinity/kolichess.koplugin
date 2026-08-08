@@ -85,7 +85,7 @@ end
 
 --- Build a curl command line (quoted args) for the given request.
 local function curlCommand(method, url, headers, body)
-    local cmd = { "curl", "-sS", "-f", "-L", "--max-time", "20", "-X", method, "-A", "koreader-lichess/1.0" }
+    local cmd = { "curl", "-sS", "-f", "-L", "--max-time", "30", "-X", method, "-A", "koreader-lichess/1.0" }
     for k, v in pairs(headers or {}) do
         cmd[#cmd + 1] = "-H"
         -- Quote the header value so curl receives it as a single argument.
@@ -214,7 +214,7 @@ function LichessClient.requestLuaSocket(method, url, headers, body)
 end
 
 function LichessClient.requestCurl(method, url, headers, body)
-    local cmd = { "curl", "-sS", "-f", "-L", "--max-time", "20", "-X", method, "-A", "koreader-lichess/1.0" }
+    local cmd = { "curl", "-sS", "-f", "-L", "--max-time", "30", "-X", method, "-A", "koreader-lichess/1.0" }
     for k, v in pairs(headers or {}) do
         cmd[#cmd + 1] = "-H"
         -- Quote the header value so curl receives it as a single argument
@@ -426,7 +426,7 @@ function LichessClient.openStreamCurl(url, token, onData, onError)
     local pidfile = os.tmpname()
     local headers = string.format('-H "Authorization: Bearer %s" -H "Accept: application/x-ndjson"', token)
     local cmd = string.format(
-        '( curl -sN -L --connect-timeout 10 -A "koreader-lichess/1.0" %s "%s" > "%s" 2> "%s" & echo $! > "%s" )',
+        '( curl -sN -L --connect-timeout 15 -A "koreader-lichess/1.0" %s "%s" > "%s" 2> "%s" & echo $! > "%s" )',
         headers, url, tmp, errfile, pidfile)
     os.execute(cmd)
 
