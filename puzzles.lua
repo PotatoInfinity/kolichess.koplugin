@@ -482,7 +482,10 @@ function PuzzleScreen:onExit()
         text = _("Exit Lichess Puzzles?"),
         ok_text = _("Exit"),
         ok_callback = function()
-            UIManager:close(self)
+            -- The puzzle popup covers the full screen; without an explicit
+            -- refresh the e-ink display keeps showing the stale puzzle until
+            -- the next input, making it look like a second tap is needed.
+            UIManager:close(self, "ui")
         end,
     })
 end
