@@ -415,18 +415,56 @@ end
 
 function LichessClient.openStreamCurl(url, token, onData, onError)
     local tmp = os.tmpname()
+    local errfile = os.tmpname()
+    local pidfile = os.tmpname()
     local headers = string.format('-H "Authorization: Bearer %s" -H "Accept: application/x-ndjson"', token)
     local cmd = string.format(
-        'curl -sN -L -A "koreader-lichess/1.0" %s "%s" > "%s" 2>/dev/null &',
-        headers, url, tmp)
+        '( curl -sN -L --connect-timeout 10 -A "koreader-lichess/1.0" %s "%s" > "%s" 2> "%s" & echo $! > "%s" )',
+        headers, url, tmp, errfile, pidfile)
     os.execute(cmd)
 
-    local handle = { closed = false, tmp = tmp }
+    local handle = { closed = false, tmp = tmp, errfile = errfile, pidfile = pidfile }
     local size = 0
     local buffer = ""
 
+    local function cleanup()
+        pcall(os.remove, tmp)
+        pcall(os.remove, errfile)
+        pcall(os.remove, pidfile)
+    end
+
+    local function fail(msg)
+        if handle.closed then return end
+        handle.closed = true
+        os.execute('pkill -f "curl.*' .. tmp .. '" 2>/dev/null')
+        cleanup()
+        if onError then onError(msg) end
+    end
+
+    -- Returns true while the curl subprocess is still running.
+    local function curlAlive()
+        local f = io.open(pidfile, "r")
+        if not f then return true end
+        local pid = (f:read("*l") or ""):gsub("%s+", "")
+        f:close()
+        if pid == "" then return true end
+        return os.execute('kill -0 ' .. pid .. ' 2>/dev/null') == true
+    end
+
     local function poll()
         if handle.closed then return end
+
+        -- If curl wrote to stderr, the connection failed (e.g. connect timeout).
+        local ef = io.open(errfile, "r")
+        if ef then
+            local errtext = ef:read("*a") or ""
+            ef:close()
+            if errtext ~= "" then
+                fail(_("Stream connection failed: ") .. tostring(errtext):gsub("%s+", " "))
+                return
+            end
+        end
+
         local f = io.open(tmp, "r")
         if f then
             f:seek("set", size)
@@ -449,6 +487,20 @@ function LichessClient.openStreamCurl(url, token, onData, onError)
                 end
             end
         end
+
+        -- If curl has exited, the stream is over (connection failed before
+        -- any data, or the server closed the connection after data flowed).
+        if not handle.closed and not curlAlive() then
+            if size == 0 then
+                fail(_("Stream connection failed."))
+            else
+                handle.closed = true
+                cleanup()
+                if onError then onError(_("Stream closed by server.")) end
+            end
+            return
+        end
+
         if not handle.closed then
             UIManager:scheduleIn(0.2, poll)
         end
@@ -458,7 +510,7 @@ function LichessClient.openStreamCurl(url, token, onData, onError)
         if handle.closed then return end
         handle.closed = true
         os.execute('pkill -f "curl.*' .. tmp .. '" 2>/dev/null')
-        pcall(os.remove, tmp)
+        cleanup()
     end
 
     UIManager:nextTick(poll)

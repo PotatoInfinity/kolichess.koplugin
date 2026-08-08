@@ -80,6 +80,9 @@ local Kochess = FrameContainer:extend{
     status = "idle",
     seek_handle = nil,
     game_handle = nil,
+    game_watchdog = nil,
+    game_retry_count = 0,
+    game_connected = false,
     last_moves = "",
     wtime = 0,
     btime = 0,
@@ -138,6 +141,11 @@ function Kochess:closeStreams()
         self.game_handle:close()
         self.game_handle = nil
     end
+    if self.game_watchdog then
+        self.game_watchdog:cancel()
+        self.game_watchdog = nil
+    end
+    self.game_connected = false
 end
 
 function Kochess:handleEvent(event)
@@ -159,8 +167,16 @@ function Kochess:showLobby()
         parent = self,
         onStart = function(opts) self:startSeek(opts) end,
         onPuzzles = function() self:openPuzzles() end,
+        onExit = function() self:onExitPlugin() end,
     }
     lobby:show()
+end
+
+function Kochess:onExitPlugin()
+    self:closeStreams()
+    self.clock_running = false
+    self.status = "idle"
+    UIManager:close(self, "full")
 end
 function Kochess:openPuzzles()
     if UIManager.isWidgetShown and UIManager:isWidgetShown(self) then
@@ -227,13 +243,52 @@ end
 
 function Kochess:openGameStream(game_id)
     if self.game_handle then self.game_handle:close() end
+    self.game_retry_count = 0
+    self.game_connected = false
+    self.game_id = game_id
     self:setInfoString(_("Game found - connecting..."))
+    self:connectGameStream(game_id)
+    self:armGameWatchdog(game_id)
+end
+
+function Kochess:connectGameStream(game_id)
     self.game_handle = Lichess.openStream(
         BASE_URL .. "/api/board/game/stream/" .. game_id,
         self.token,
         function(data) self:onGameEvent(data) end,
         function(err) self:onStreamError("game", err) end
     )
+end
+
+function Kochess:armGameWatchdog(game_id)
+    if self.game_watchdog then
+        self.game_watchdog:cancel()
+        self.game_watchdog = nil
+    end
+    -- If the stream hasn't delivered gameFull within 5s, force a reconnection.
+    -- Lichess aborts games when the player does not connect in time.
+    self.game_watchdog = UIManager:scheduleIn(5, function()
+        self.game_watchdog = nil
+        if self.status == "seeking" and self.game_id == game_id and not self.game_connected then
+            self:retryGameStream(game_id)
+        end
+    end)
+end
+
+function Kochess:retryGameStream(game_id)
+    if self.status ~= "seeking" or self.game_id ~= game_id then return end
+    self.game_retry_count = (self.game_retry_count or 0) + 1
+    if self.game_retry_count > 4 then
+        self:setInfoString(_("Cannot connect to the game. It may have been aborted."))
+        return
+    end
+    if self.game_handle then
+        self.game_handle:close()
+        self.game_handle = nil
+    end
+    self:setInfoString(_("Game found - reconnecting..."))
+    self:connectGameStream(game_id)
+    self:armGameWatchdog(game_id)
 end
 
 function Kochess:onStreamError(kind, err)
@@ -255,6 +310,26 @@ function Kochess:onStreamError(kind, err)
                 )
             end
         end)
+    elseif kind == "game" then
+        if self.status == "started" and self.game_id then
+            -- Game stream dropped mid-game; reconnect.
+            self.game_retry_count = (self.game_retry_count or 0) + 1
+            if self.game_retry_count > 4 then
+                self:setInfoString(_("Connection lost to lichess."))
+                return
+            end
+            self:setInfoString(_("Connection lost - reconnecting..."))
+            if self.game_handle then
+                self.game_handle:close()
+                self.game_handle = nil
+            end
+            self:connectGameStream(self.game_id)
+        else
+            -- Game stream connection failed before the game started;
+            -- reconnect to avoid the game being aborted because we never
+            -- saw gameFull.
+            self:retryGameStream(self.game_id)
+        end
     else
         self:setInfoString(_("Game stream error: ") .. tostring(err))
     end
@@ -277,6 +352,11 @@ end
 
 function Kochess:onGameFull(data)
     self.status = "started"
+    self.game_connected = true
+    if self.game_watchdog then
+        self.game_watchdog:cancel()
+        self.game_watchdog = nil
+    end
     self:initGame(data)
     self:onGameState(data.state or {})
     self:startClockTicker()
@@ -321,6 +401,7 @@ end
 
 function Kochess:onGameState(state)
     if not state then return end
+    if self.status == "over" then return end
     if state.moves and state.moves ~= "" then
         self:syncMoves(state.moves)
     end
@@ -445,6 +526,10 @@ end
 function Kochess:handleGameOver(state)
     self.status = "over"
     self.clock_running = false
+    if self.game_watchdog then
+        self.game_watchdog:cancel()
+        self.game_watchdog = nil
+    end
     self:updateBoardEnabled()
     self:syncMoves(state.moves or self.last_moves)
 
@@ -497,6 +582,7 @@ function Kochess:ratingText(r)
 end
 
 function Kochess:startClockTicker()
+    if self.clock_running then return end
     self.clock_running = true
     local last = os.time()
     local function tick()

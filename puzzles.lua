@@ -42,6 +42,7 @@ local PuzzleScreen = FrameContainer:extend{
     my_color = nil,
     initial_pgn = "",
     initial_ply = 0,
+    answered = false,
 }
 
 function PuzzleScreen:onCloseWidget()
@@ -103,16 +104,17 @@ function PuzzleScreen:buildGameFromPgn()
     if not game.load_pgn(self.initial_pgn) then
         return nil
     end
-    -- initialPly is the 1-indexed ply number of the player's first
-    -- puzzle move. The puzzle position is reached after initialPly-1
-    -- plies, so undo any moves beyond that point.
-    local all_moves = game:history()
-    local to_undo = #all_moves - (self.initial_ply - 1)
-    if to_undo < 0 then
+    -- The lichess puzzle API's game.pgn ends exactly at the puzzle position
+    -- (initialPly is metadata). The final PGN position is the puzzle start,
+    -- so no further cutting is needed.
+    self.initial_fen = game.fen()
+    return game
+end
+
+function PuzzleScreen:buildGameFromFen()
+    local game = Chess:new()
+    if not game.load(self.initial_fen) then
         return nil
-    end
-    for _ = 1, to_undo do
-        game.undo()
     end
     return game
 end
@@ -126,12 +128,18 @@ function PuzzleScreen:initPuzzle()
     self.game.set_human(Chess.WHITE, true)
     self.game.set_human(Chess.BLACK, true)
 
-    -- The player always plays the side to move in the puzzle.
-    -- initialPly odd -> White to move (player is White);
-    -- initialPly even -> Black to move (player is Black).
-    self.my_color = (self.initial_ply % 2 == 1) and Chess.WHITE or Chess.BLACK
+    -- The player always plays the side to move in the puzzle: that is the
+    -- side to move at the final PGN position (authoritative).
+    local fen_turn = self.initial_fen:match("^%S+%s+(%S)")
+    if fen_turn == "b" or fen_turn == "w" then
+        self.my_color = (fen_turn == "b") and Chess.BLACK or Chess.WHITE
+    else
+        -- Fallback: initialPly odd -> White to move; even -> Black to move.
+        self.my_color = (self.initial_ply % 2 == 1) and Chess.WHITE or Chess.BLACK
+    end
     self.solution_idx = 0
     self.my_turn = true
+    self.answered = false
 
     self.board.game = self.game
     self.board.enabled = true
@@ -146,7 +154,8 @@ end
 
 function PuzzleScreen:restartPuzzle()
     if not self.game then return end
-    self.game = self:buildGameFromPgn()
+    -- Rebuild from the cached FEN (fast) instead of re-parsing the full PGN.
+    self.game = (self.initial_fen and self:buildGameFromFen()) or self:buildGameFromPgn()
     if not self.game then
         self:setInfo(_("Could not rebuild the puzzle position."))
         return
@@ -155,11 +164,33 @@ function PuzzleScreen:restartPuzzle()
     self.game.set_human(Chess.BLACK, true)
     self.solution_idx = 0
     self.my_turn = true
+    self.answered = false
     self.board.game = self.game
     self.board.enabled = true
     self.board:setFlipped(self.my_color == Chess.BLACK)
     self.board:updateBoard()
     self:setInfo(_("Solve the puzzle. Your move:"))
+end
+
+function PuzzleScreen:showAnswer()
+    if not self.game or self.answered then return end
+    self.answered = true
+    self.my_turn = false
+    self.board.enabled = false
+    -- Play all remaining solution moves and show them as SAN.
+    local san_moves = {}
+    while self.solution_idx < #self.solution do
+        self.solution_idx = self.solution_idx + 1
+        local m = self:applyUci(self.solution[self.solution_idx])
+        if m and m.san then
+            san_moves[#san_moves + 1] = m.san
+        end
+    end
+    if #san_moves > 0 then
+        self:setInfo(_("Solution: ") .. table.concat(san_moves, " "))
+    else
+        self:setInfo(_("Puzzle solved!"))
+    end
 end
 
 function PuzzleScreen:buildLayout()
@@ -180,11 +211,12 @@ function PuzzleScreen:buildLayout()
         show_selected = true,
     }
 
-    local big = math.floor((self.full_width - 2 * Size.padding.large) / 3)
+    local big = math.floor((self.full_width - 2 * Size.padding.large) / 4)
     local btn_h = Screen:scaleBySize(34)
     local toolbar = HorizontalGroup:new{
         ButtonWidget:new{ text = _("New Puzzle"), width = big, height = btn_h, padding = 0, border = 0, callback = function() self:newPuzzle() end },
         ButtonWidget:new{ text = _("Restart"), width = big, height = btn_h, padding = 0, border = 0, callback = function() self:restartPuzzle() end },
+        ButtonWidget:new{ text = _("Show Answer"), width = big, height = btn_h, padding = 0, border = 0, callback = function() self:showAnswer() end },
         ButtonWidget:new{ text = _("Exit"), width = big, height = btn_h, padding = 0, border = 0, callback = function() self:onExit() end },
     }
 
@@ -263,10 +295,13 @@ function PuzzleScreen:onMove(move)
     -- Next solution move is the opponent's reply: auto-play it.
     self.my_turn = false
     self.board.enabled = false
-    local opp_uci = self.solution[self.solution_idx + 1]
+    local current_idx = self.solution_idx
+    local opp_uci = self.solution[current_idx + 1]
     UIManager:nextTick(function()
         if not self.game then return end
-        self.solution_idx = self.solution_idx + 1
+        -- Skip if the puzzle was restarted or the answer was shown meanwhile.
+        if self.answered or self.solution_idx ~= current_idx then return end
+        self.solution_idx = current_idx + 1
         self:applyUci(opp_uci)
         if self.solution_idx >= #self.solution then
             self.my_turn = false

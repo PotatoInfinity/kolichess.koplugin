@@ -76,6 +76,7 @@ function LobbyWidget:new(opts)
         parent = opts.parent,
         onStart = opts.onStart,
         onPuzzles = opts.onPuzzles,
+        onExit = opts.onExit,
         token = opts.parent.token,
         account = opts.parent.account,
         dialog = nil,
@@ -333,6 +334,10 @@ function LobbyWidget:buildActions()
     self.action_puzzles = makeButton(_("Puzzles"), function()
         if self.onPuzzles then self.onPuzzles() end
     end)
+    self.action_exit = makeButton(_("Exit"), function()
+        UIManager:close(self.dialog)
+        if self.onExit then self.onExit() end
+    end)
 end
 
 function LobbyWidget:startGame()
@@ -374,6 +379,8 @@ function LobbyWidget:assembleContent()
             CenterContainer:new{ dimen = Geometry:new{ w = D.width, h = self.action_start:getSize().h }, self.action_start },
             VerticalSpan:new{ width = Size.padding.small },
             CenterContainer:new{ dimen = Geometry:new{ w = D.width, h = self.action_puzzles:getSize().h }, self.action_puzzles },
+            VerticalSpan:new{ width = Size.padding.small },
+            CenterContainer:new{ dimen = Geometry:new{ w = D.width, h = self.action_exit:getSize().h }, self.action_exit },
             VerticalSpan:new{ width = Size.padding.large },
             CenterContainer:new{
                 dimen = Geometry:new{ w = D.title_bar:getSize().w, h = D.button_table:getSize().h },
