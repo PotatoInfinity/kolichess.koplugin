@@ -192,7 +192,7 @@ function PuzzleScreen:buildLayout()
     local toolbar = HorizontalGroup:new{
         ButtonWidget:new{ text = _("New Puzzle"), width = big, height = btn_h, padding = 0, border = 0, callback = function() self:newPuzzle() end },
         ButtonWidget:new{ text = _("Restart"), width = big, height = btn_h, padding = 0, border = 0, callback = function() self:restartPuzzle() end },
-        ButtonWidget:new{ text = _("✕"), width = big, height = btn_h, padding = 0, border = 0, callback = function() self:onExit() end },
+        ButtonWidget:new{ text = _("Exit"), width = big, height = btn_h, padding = 0, border = 0, callback = function() self:onExit() end },
     }
 
     self.info_widget = require("ui/widget/textboxwidget"):new{

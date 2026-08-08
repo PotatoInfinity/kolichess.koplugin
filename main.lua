@@ -642,7 +642,7 @@ function Kochess:buildGameLayout()
         callback = function() self:onExitGame() end,
     }
     local exit_btn = ButtonWidget:new{
-        text = _("✕"), width = btn_w, height = toolbar_btn_h,
+        text = _("Exit"), width = btn_w, height = toolbar_btn_h,
         padding = 0, margin = 0, bordersize = 0,
         callback = function() self:onExitGame() end,
     }
