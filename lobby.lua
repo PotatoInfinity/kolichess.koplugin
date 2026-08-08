@@ -109,9 +109,8 @@ end
 function LobbyWidget:refreshAccount()
     if not self.token then return end
     local LichessClient = require("lichessclient")
-    UIManager:nextTick(function()
+    LichessClient.requestAsync("GET", "/api/account", { token = self.token }, function(ok, account)
         if not self.token then return end
-        local ok, account = LichessClient.request("GET", "/api/account", { token = self.token })
         if ok and type(account) == "table" and account.id then
             self.parent.account = account
             if self.account_btn and self.account_btn.setText then

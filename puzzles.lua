@@ -75,12 +75,11 @@ function PuzzleScreen:fetchPuzzle()
     self._fetching = true
     self:setInfo(_("Loading puzzle..."))
     local LichessClient = require("lichessclient")
-    UIManager:nextTick(function()
+    LichessClient.requestAsync("GET", "/api/puzzle/next", {
+        token = self.token,
+        query = { puzzleId = "random" },
+    }, function(ok, data)
         if not self._fetching then return end
-        local ok, data = LichessClient.request("GET", "/api/puzzle/next", {
-            token = self.token,
-            query = { puzzleId = "random" },
-        })
         if not ok or type(data) ~= "table" or not data.game then
             self:setInfo(_("Could not fetch a puzzle. Check network/token."))
             self._fetching = nil

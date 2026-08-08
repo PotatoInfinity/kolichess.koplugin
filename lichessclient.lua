@@ -30,7 +30,9 @@ local function hasCmd(cmd)
     return out ~= ""
 end
 
-LichessClient.transport = (socket and https and ltn12) and "luasocket" or (hasCmd("curl") and "curl") or nil
+-- Prefer curl (subprocess = never blocks the single-threaded UI). LuaSocket
+-- remains as a fallback when curl is unavailable.
+LichessClient.transport = hasCmd("curl") and "curl" or (socket and https and ltn12) and "luasocket" or nil
 
 --- Read the API token from token.txt in the plugin root.
 --- @param plugin_path string
@@ -56,17 +58,19 @@ end
 --- @param path string e.g. "/api/account"
 --- @param opts table { token, query, body }
 --- @return boolean ok, string|table body, number status
-function LichessClient.request(method, path, opts)
-    opts = opts or {}
+local function buildUrl(path, query)
     local url = BASE_URL .. path
-    if opts.query and next(opts.query) then
+    if query and next(query) then
         local parts = {}
-        for k, v in pairs(opts.query) do
+        for k, v in pairs(query) do
             parts[#parts + 1] = k .. "=" .. tostring(v)
         end
         url = url .. "?" .. table.concat(parts, "&")
     end
+    return url
+end
 
+local function buildHeaders(opts)
     local headers = {
         ["Accept"] = "application/json",
     }
@@ -76,7 +80,40 @@ function LichessClient.request(method, path, opts)
     if opts.body then
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     end
+    return headers
+end
 
+--- Build a curl command line (quoted args) for the given request.
+local function curlCommand(method, url, headers, body)
+    local cmd = { "curl", "-sS", "-f", "-L", "--max-time", "20", "-X", method, "-A", "koreader-lichess/1.0" }
+    for k, v in pairs(headers or {}) do
+        cmd[#cmd + 1] = "-H"
+        -- Quote the header value so curl receives it as a single argument.
+        local escaped = tostring(v):gsub('"', '\\"')
+        cmd[#cmd + 1] = string.format('"%s: %s"', k, escaped)
+    end
+    if body then
+        cmd[#cmd + 1] = "--data-binary"
+        cmd[#cmd + 1] = body
+    end
+    cmd[#cmd + 1] = url
+    return table.concat(cmd, " ")
+end
+
+local function jsonOrText(text)
+    local ok, data = pcall(json.decode, text)
+    if ok then
+        return true, data
+    end
+    return false, text
+end
+
+--- Synchronous request (BLOCKING - do not use in UI handlers).
+--- Kept for internal/simple uses only.
+function LichessClient.request(method, path, opts)
+    opts = opts or {}
+    local url = buildUrl(path, opts.query)
+    local headers = buildHeaders(opts)
     if LichessClient.transport == "luasocket" then
         return LichessClient.requestLuaSocket(method, url, headers, opts.body)
     end
@@ -84,6 +121,70 @@ function LichessClient.request(method, path, opts)
         return LichessClient.requestCurl(method, url, headers, opts.body)
     end
     return false, _("No network transport available (LuaSocket nor curl)."), 0
+end
+
+--- Asynchronous request: NEVER blocks the UI.
+--- Spawns curl in the background, writes the response to a temp file, and
+--- polls via UIManager timers. The callback runs on the UI thread.
+--- @param method string "GET"|"POST"|"DELETE"
+--- @param path string
+--- @param opts table { token, query, body }
+--- @param callback function(ok, body, status)
+function LichessClient.requestAsync(method, path, opts, callback)
+    opts = opts or {}
+    local url = buildUrl(path, opts.query)
+    local headers = buildHeaders(opts)
+
+    if LichessClient.transport ~= "curl" then
+        -- No curl: do a (blocking) request off the UI path via nextTick.
+        -- curl is preferred so this is a rare fallback.
+        UIManager:nextTick(function()
+            local ok, body, status = LichessClient.request(method, path, opts)
+            if callback then callback(ok, body, status) end
+        end)
+        return { closed = true }
+    end
+
+    local shell = curlCommand(method, url, headers, opts.body)
+    local out = os.tmpname()
+    local done = out .. ".done"
+
+    -- Spawn curl in the background; write a DONE sentinel when it exits.
+    os.execute(string.format('( %s > "%s" 2>/dev/null; echo done > "%s" ) &',
+        shell, out, done))
+
+    local handle = { closed = false }
+    local function poll()
+        if handle.closed then return end
+        local df = io.open(done, "r")
+        if not df then
+            UIManager:scheduleIn(0.15, poll)
+            return
+        end
+        df:close()
+        handle.closed = true
+        local f = io.open(out, "rb")
+        local text = ""
+        if f then
+            text = f:read("*a") or ""
+            f:close()
+        end
+        pcall(os.remove, out)
+        pcall(os.remove, done)
+        -- curl -f exits non-zero on HTTP >= 400: treat empty/text-only as error.
+        local ok, body, status
+        if text and text:sub(1, 1) == "{" then
+            ok, body = jsonOrText(text)
+            status = ok and 200 or 0
+        else
+            ok = false
+            body = text ~= "" and text or _("Request failed (check token/network).")
+            status = 0
+        end
+        if callback then callback(ok, body, status) end
+    end
+    UIManager:nextTick(poll)
+    return handle
 end
 
 function LichessClient.requestLuaSocket(method, url, headers, body)

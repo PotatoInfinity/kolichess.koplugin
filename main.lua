@@ -115,12 +115,13 @@ function Kochess:init()
     self.ui.menu:registerToMainMenu(self)
     self:installIconsIfNeeded()
     self.token = Lichess.readToken(PLUGIN_PATH)
-    UIManager:nextTick(function()
-        local ok, account = Lichess.request("GET", "/api/account", { token = self.token })
-        if ok and type(account) == "table" then
-            self.account = account
-        end
-    end)
+    if self.token then
+        Lichess.requestAsync("GET", "/api/account", { token = self.token }, function(ok, account)
+            if ok and type(account) == "table" then
+                self.account = account
+            end
+        end)
+    end
 end
 
 function Kochess:onCloseWidget()
@@ -202,10 +203,8 @@ function Kochess:startSeek(opts)
             function(err) self:onStreamError("event", err) end
         )
     end)
-    UIManager:nextTick(function()
-        if self.status ~= "seeking" then return end
-        local ok, body, status = Lichess.request("POST", "/api/board/seek", { token = token, query = params })
-        if not ok then
+    Lichess.requestAsync("POST", "/api/board/seek", { token = token, query = params }, function(ok, body, status)
+        if not ok and self.status == "seeking" then
             self:setInfoString(_("Seek failed (status ") .. tostring(status) .. "). " .. tostring(body))
         end
     end)
@@ -389,12 +388,7 @@ function Kochess:onMoveExecuted(move)
 
     local token = self.token
     local game_id = self.game_id
-    UIManager:nextTick(function()
-        local ok, body, status = Lichess.request(
-            "POST",
-            "/api/board/game/" .. game_id .. "/move/" .. uci,
-            { token = token }
-        )
+    Lichess.requestAsync("POST", "/api/board/game/" .. game_id .. "/move/" .. uci, { token = token }, function(ok, body, status)
         self.move_pending = false
         if not ok then
             self:setInfoString(_("Move failed: ") .. tostring(body or status))
@@ -412,9 +406,7 @@ function Kochess:onResign()
         ok_callback = function()
             local game_id = self.game_id
             local token = self.token
-            UIManager:nextTick(function()
-                Lichess.request("POST", "/api/board/game/" .. game_id .. "/resign", { token = token })
-            end)
+            Lichess.requestAsync("POST", "/api/board/game/" .. game_id .. "/resign", { token = token })
         end,
     })
 end
@@ -425,9 +417,7 @@ function Kochess:onOfferDraw()
     self.draw_offered = true
     local game_id = self.game_id
     local token = self.token
-    UIManager:nextTick(function()
-        Lichess.request("POST", "/api/board/game/" .. game_id .. "/draw/yes", { token = token })
-    end)
+    Lichess.requestAsync("POST", "/api/board/game/" .. game_id .. "/draw/yes", { token = token })
     self:setInfoString(_("Draw offered - waiting..."))
 end
 
@@ -440,17 +430,13 @@ function Kochess:showDrawOfferDialog()
             self.opponent_draw_offer = false
             local game_id = self.game_id
             local token = self.token
-            UIManager:nextTick(function()
-                Lichess.request("POST", "/api/board/game/" .. game_id .. "/draw/yes", { token = token })
-            end)
+            Lichess.requestAsync("POST", "/api/board/game/" .. game_id .. "/draw/yes", { token = token })
         end,
         cancel_callback = function()
             self.opponent_draw_offer = false
             local game_id = self.game_id
             local token = self.token
-            UIManager:nextTick(function()
-                Lichess.request("POST", "/api/board/game/" .. game_id .. "/draw/no", { token = token })
-            end)
+            Lichess.requestAsync("POST", "/api/board/game/" .. game_id .. "/draw/no", { token = token })
         end,
     })
 end
