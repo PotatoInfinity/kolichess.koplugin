@@ -1,6 +1,6 @@
 local _ = require("gettext")
 return {
     name        = "kolichess",
-    fullname    = _("Koli Chess"),
-    description = _([[Play chess on lichess.org from KOReader - online board games, puzzles, and opponents.]]),
+    fullname    = _("Koli Chess Puzzles"),
+    description = _([[Solve lichess.org puzzles from KOReader.]]),
 }

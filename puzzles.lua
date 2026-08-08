@@ -45,10 +45,6 @@ local PuzzleScreen = FrameContainer:extend{
     answered = false,
 }
 
-function PuzzleScreen:onCloseWidget()
-    self._fetching = nil
-end
-
 function PuzzleScreen:init()
     self.dimensions = Geometry:new{ w = self.full_width, h = self.full_height }
     self.covers_fullscreen = true
@@ -248,14 +244,10 @@ end
 
 function PuzzleScreen:onExit()
     UIManager:show(ConfirmBox:new{
-        text = _("Leave puzzles and return to the lobby?"),
-        ok_text = _("Leave"),
+        text = _("Exit Lichess Puzzles?"),
+        ok_text = _("Exit"),
         ok_callback = function()
-            local parent = self.parent
             UIManager:close(self)
-            if parent and parent.showLobby then
-                parent:showLobby()
-            end
         end,
     })
 end
@@ -296,6 +288,7 @@ function PuzzleScreen:onMove(move)
         self.my_turn = false
         self.board.enabled = false
         self:setInfo(_("Puzzle solved!"))
+        self:scheduleNextPuzzle()
         return
     end
 
@@ -314,12 +307,36 @@ function PuzzleScreen:onMove(move)
             self.my_turn = false
             self.board.enabled = false
             self:setInfo(_("Puzzle solved!"))
+            self:scheduleNextPuzzle()
         else
             self.my_turn = true
             self.board.enabled = true
             self:setInfo(_("Your move:"))
         end
     end)
+end
+
+function PuzzleScreen:scheduleNextPuzzle()
+    -- Briefly show the solved state, then auto-advance to the next puzzle.
+    -- The player can still interrupt with Restart / New Puzzle.
+    if self._next_timer then
+        self._next_timer:cancel()
+    end
+    self._next_timer = UIManager:scheduleIn(1.5, function()
+        self._next_timer = nil
+        if self._fetching then return end
+        if self.solution_idx >= #self.solution and not self.answered then
+            self:newPuzzle()
+        end
+    end)
+end
+
+function PuzzleScreen:onCloseWidget()
+    if self._next_timer then
+        self._next_timer:cancel()
+        self._next_timer = nil
+    end
+    self._fetching = nil
 end
 
 function PuzzleScreen:openPromotionDialog(f, t, c)

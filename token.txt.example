@@ -1,18 +1,18 @@
 # Lichess Personal Access Token
 #
-# QUICK WAY: open this pre-filled link in a browser (the required scopes
-# are already ticked for you), then copy the token it creates:
+# Optional for puzzles: the plugin works anonymously without a token, but a
+# token gives higher puzzle-fetch rate limits.
 #
-# https://lichess.org/account/oauth/token/create?scopes[]=board:play&scopes[]=challenge:read&scopes[]=challenge:write&scopes[]=puzzle:read&description=KOReader
+# QUICK WAY: open this pre-filled link in a browser (the puzzles scope is
+# already ticked for you), then copy the token it creates:
+#
+# https://lichess.org/account/oauth/token/create?scopes[]=puzzle:read&description=KOReader
 #
 # MANUAL WAY:
 # 1. Go to https://lichess.org/account/oauth/token/create (log in first)
 # 2. Give the token a description, e.g. "KOReader"
 # 3. Under "Scopes" select:
-#    - Board play                            (board:play)
-#    - Challenges: Read incoming challenges   (challenge:read)
-#    - Challenges: Send/accept/reject chal.   (challenge:write)
-#    - Puzzles: Read puzzle activity         (puzzle:read)
+#    - Puzzles: Read puzzle activity   (puzzle:read)
 # 4. Click "Submit", then copy the token (starts with "lip_")
 #
 # Create a file named token.txt in this plugin folder (next to this example)
